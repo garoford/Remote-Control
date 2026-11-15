@@ -1895,6 +1895,16 @@ html[data-rc-theme="light"] #rc-auto-modal {
   font: inherit;
 }
 
+/* Name field of the phone edit modal: 16px so iOS does not zoom in. */
+.rc-auto-input {
+  font-size: 16px;
+  outline: none;
+}
+
+.rc-auto-input:focus {
+  border-color: var(--rc-blue);
+}
+
 html[data-rc-theme="light"] .rc-auto-select {
   background: #fff;
   border-color: rgb(64 63 83 / 0.25);

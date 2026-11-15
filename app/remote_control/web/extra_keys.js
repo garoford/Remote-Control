@@ -7096,6 +7096,26 @@
     row.appendChild(main);
     row.appendChild(
       wsButton("✎", "rc-ws-act", "Renombrar o mover " + ws.name, function () {
+        if (editInModal()) {
+          drawerConfirm = "";
+          openNameModal({
+            title: "Editar workspace",
+            value: ws.name,
+            groups: wsGroups(),
+            group: ws.group,
+            onSave: function (name, group) {
+              var moved = group && group !== ws.group;
+              var renamed = name !== ws.name;
+              var done = renamed ? wsPost({ op: "rename", id: ws.id, name: name }) : Promise.resolve();
+              if (moved) {
+                done.then(function () {
+                  wsPost({ op: "move", id: ws.id, group: group });
+                });
+              }
+            },
+          });
+          return;
+        }
         drawerEdit = ws.id;
         drawerConfirm = "";
         renderDrawer();
@@ -7198,6 +7218,17 @@
     if (!group.fixed) {
       head.appendChild(
         wsButton("✎", "rc-ws-act", "Renombrar grupo " + group.name, function () {
+          if (editInModal()) {
+            groupConfirm = "";
+            openNameModal({
+              title: "Renombrar grupo",
+              value: group.name,
+              onSave: function (name) {
+                if (name !== group.name) wsPost({ op: "groupRename", group: group.id, name: name });
+              },
+            });
+            return;
+          }
           groupEdit = group.id;
           groupConfirm = "";
           renderDrawer();
@@ -7523,6 +7554,85 @@
     return bar;
   }
 
+  // --- Phone: names are edited in a modal ---------------------------------------
+  // On a phone the drawer row is too narrow and the keyboard covers it, so the
+  // pencils (and "+ Nuevo grupo", "+ Agregar perfil") open this instead.
+
+  function editInModal() {
+    return document.documentElement.dataset.rcDevice === "phone";
+  }
+
+  // opts: {title, value, placeholder, save, groups, group, onSave(name, group)}
+  function openNameModal(opts) {
+    if (autoBusy) return;
+    var card = autoModalShell();
+    card.querySelector(".rc-auto-title").textContent = opts.title;
+    var field = document.createElement("label");
+    field.className = "rc-auto-field";
+    var ask = document.createElement("span");
+    ask.textContent = "Nombre";
+    var input = document.createElement("input");
+    input.className = "rc-auto-select rc-auto-input";
+    input.type = "text";
+    input.maxLength = 40;
+    input.value = opts.value || "";
+    input.placeholder = opts.placeholder || "";
+    input.setAttribute("enterkeyhint", "done");
+    field.appendChild(ask);
+    field.appendChild(input);
+    card.appendChild(field);
+    var pick = null;
+    if (opts.groups && opts.groups.length > 1) {
+      var where = document.createElement("label");
+      where.className = "rc-auto-field";
+      var whereAsk = document.createElement("span");
+      whereAsk.textContent = "Grupo";
+      pick = document.createElement("select");
+      pick.className = "rc-auto-select";
+      opts.groups.forEach(function (g) {
+        var opt = document.createElement("option");
+        opt.value = g.id;
+        opt.textContent = g.name;
+        if (g.id === opts.group) opt.selected = true;
+        pick.appendChild(opt);
+      });
+      where.appendChild(whereAsk);
+      where.appendChild(pick);
+      card.appendChild(where);
+    }
+    var bar = document.createElement("div");
+    bar.className = "rc-auto-actions";
+    var go;
+    function save() {
+      var name = input.value.trim();
+      if (!name) return;
+      var modal = document.getElementById("rc-auto-modal");
+      if (modal) modal.remove();
+      opts.onSave(name, pick ? pick.value : "");
+    }
+    function sync() {
+      go.disabled = !input.value.trim();
+    }
+    bar.appendChild(wsButton("Cancelar", "rc-auto-cancel", "", closeAutoModal));
+    go = wsButton(opts.save || "Guardar", "rc-auto-go", "", save);
+    bar.appendChild(go);
+    card.appendChild(bar);
+    input.addEventListener("input", sync);
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        save();
+      }
+    });
+    sync();
+    setTimeout(function () {
+      try {
+        input.focus();
+        input.select();
+      } catch (_) {}
+    }, 0);
+  }
+
   // --- Clear: empty a group ----------------------------------------------------
 
   function openClearModal(group) {
@@ -7821,6 +7931,21 @@
       row.appendChild(main);
       row.appendChild(
         wsButton("✎", "rc-ws-act", "Cambiar el nombre de " + p.label, function () {
+          if (editInModal()) {
+            openNameModal({
+              title: "Renombrar perfil",
+              value: p.label,
+              onSave: function (label) {
+                if (label === p.label) return;
+                postProfiles({ op: "rename", id: p.id, label: label }).then(function (payload) {
+                  if (payload && payload.ok === false && payload.error) showToast(payload.error);
+                  else showToast("Ahora se llama «" + label + "»");
+                  renderProfiles();
+                });
+              },
+            });
+            return;
+          }
           profRenaming = p.id;
           profEditing = false;
           renderProfiles();
@@ -7878,6 +8003,21 @@
     } else {
       box.appendChild(
         wsButton("+ Agregar perfil", "rc-ws-profile-add", "", function () {
+          if (editInModal()) {
+            openNameModal({
+              title: "Nuevo perfil",
+              placeholder: "Nombre (ej. Luis)",
+              save: "Crear",
+              onSave: function (label) {
+                postProfiles({ op: "create", label: label }).then(function (payload) {
+                  if (payload && payload.ok === false && payload.error) showToast(payload.error);
+                  else if (payload && payload.id) showToast("Perfil «" + label + "» creado");
+                  renderProfiles();
+                });
+              },
+            });
+            return;
+          }
           profEditing = true;
           renderProfiles();
         })
@@ -10548,6 +10688,18 @@
     var list = document.createElement("div");
     list.id = "rc-ws-list";
     var add = wsButton("+ Nuevo grupo", "rc-ws-add", "", function () {
+      if (editInModal()) {
+        groupConfirm = "";
+        openNameModal({
+          title: "Nuevo grupo",
+          placeholder: "Nombre del grupo",
+          save: "Crear",
+          onSave: function (name) {
+            wsPost({ op: "groupCreate", name: name });
+          },
+        });
+        return;
+      }
       groupEdit = "new";
       groupConfirm = "";
       renderDrawer();
