@@ -459,7 +459,9 @@ def apply_op(state: dict, op: dict, socket: str = TMUX_SOCKET) -> dict:
             item["closing"] = sum(len(ws["tabs"]) for ws in _phone_copies(state, item["name"]))
         return {"ok": True, "plan": plan["workspaces"]}
     if kind == "herdrApply":
-        return _herdr_apply(state, socket, str(op.get("workspace") or ""), keep=str(op.get("keep") or ""))
+        panes = op.get("panes")
+        chosen = {str(p) for p in panes} if isinstance(panes, list) else None
+        return _herdr_apply(state, socket, str(op.get("workspace") or ""), keep=str(op.get("keep") or ""), panes=chosen)
     if kind == "create":
         name = _clean_name(op.get("name")) or f"Workspace {len(state['workspaces']) + 1}"
         current = _find(state, state["active"])
@@ -562,21 +564,28 @@ def _phone_copies(state: dict, name: str) -> list[dict]:
     return [w for w in state["workspaces"] if w["group"] == "gphone" and w["name"] == name]
 
 
-def _herdr_apply(state: dict, socket: str, workspace: str, keep: str = "") -> dict:
+def _herdr_apply(state: dict, socket: str, workspace: str, keep: str = "", panes: set[str] | None = None) -> dict:
     """Copy one herdr workspace into Phone, one tab per pane, each reopening
     its conversation with the pane's owner. The rest of Phone stays; an
     earlier copy of the same space is replaced.
 
     ``keep`` is the tab the phone is showing: the page closes it itself after
     moving to the new tabs, so its reconnect does not bring it back.
+    ``panes`` limits the copy to those herdr pane ids (None: all of them).
     """
     from .herdr import herdr_plan, tab_launch_context
 
     if not workspace:
         return {"ok": False, "error": "Elige un space de herdr"}
+    if panes is not None and not panes:
+        return {"ok": False, "error": "Elige al menos un panel"}
     plan = herdr_plan(workspace)
     if plan.get("error"):
         return {"ok": False, "error": plan["error"]}
+    if panes is not None:
+        plan = {"workspaces": [{**item, "panes": [p for p in item["panes"] if p.get("id") in panes]} for item in plan["workspaces"]]}
+        if not any(item["panes"] for item in plan["workspaces"]):
+            return {"ok": False, "error": "Esos paneles ya no existen en herdr"}
     conf, shell, env = tab_launch_context()
     conf_args = ["-f", str(conf)] if conf.is_file() else []
     env_args = tab_env_args(conf, shell)

@@ -108,7 +108,7 @@ def herdr_plan(workspace: str = "") -> dict:
             if not os.path.isdir(cwd):
                 cwd = home
             label = _short(pane.get("label") or pane.get("terminal_title_stripped") or os.path.basename(cwd))
-            items.append({"label": label, "cwd": cwd, "command": _pane_command(pid), "owner": owners.get(pid, "")})
+            items.append({"id": pid, "label": label, "cwd": cwd, "command": _pane_command(pid), "owner": owners.get(pid, "")})
         if items:
             out.append({"id": wid, "name": _short(ws.get("label")) or f"herdr {ws.get('number', '')}".strip(), "panes": items})
     if not out:

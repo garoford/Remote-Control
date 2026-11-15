@@ -15,8 +15,8 @@ class HerdrCopyOneSpaceTests(unittest.TestCase):
                 "id": "w5",
                 "name": "temporaltatoo",
                 "panes": [
-                    {"label": "claude", "cwd": "/tmp", "command": "RC_PROFILE=katherine claude --resume abc", "owner": "katherine"},
-                    {"label": "zsh", "cwd": "/tmp", "command": "", "owner": ""},
+                    {"id": "p1", "label": "claude", "cwd": "/tmp", "command": "RC_PROFILE=katherine claude --resume abc", "owner": "katherine"},
+                    {"id": "p2", "label": "zsh", "cwd": "/tmp", "command": "", "owner": ""},
                 ],
             }
         ]
@@ -64,6 +64,21 @@ class HerdrCopyOneSpaceTests(unittest.TestCase):
         owners = [c[-1] for c in self.tmux_calls if "@rc_prof" in c]
         self.assertEqual(owners, ["pkatherine", "p"])
         self.assertIn(("cf-remote", "send-keys", "-t", f"={new['tabs'][0]}:", "-l", "RC_PROFILE=katherine claude --resume abc"), self.tmux_calls)
+
+    def test_copies_only_the_checked_panes(self) -> None:
+        res = workspaces._herdr_apply(self.state, "cf-remote", "w5", panes={"p2"})
+        self.assertTrue(res["ok"])
+        new = self.state["workspaces"][-1]
+        self.assertEqual(len(new["tabs"]), 1)
+        self.assertEqual([c[-1] for c in self.tmux_calls if "@rc_prof" in c], ["p"])
+        # The plan herdr gave is not changed.
+        self.assertEqual(len(self.PLAN["workspaces"][0]["panes"]), 2)
+
+    def test_no_checked_pane_copies_nothing(self) -> None:
+        self.assertFalse(workspaces._herdr_apply(self.state, "cf-remote", "w5", panes=set())["ok"])
+        self.assertFalse(workspaces._herdr_apply(self.state, "cf-remote", "w5", panes={"gone"})["ok"])
+        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.state["workspaces"]), 2)
 
     def test_needs_a_space(self) -> None:
         self.assertFalse(workspaces._herdr_apply(self.state, "cf-remote", "")["ok"])

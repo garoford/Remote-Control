@@ -1961,6 +1961,42 @@ html[data-rc-theme="light"] .rc-auto-note.is-warn {
   color: var(--rc-muted);
 }
 
+/* Copiar herdr: each pane is a checkbox row. */
+.rc-auto-pane.is-pick {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.rc-auto-pane.is-pick.is-off {
+  opacity: 0.45;
+}
+
+.rc-auto-pane-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rc-auto-all {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: 12px;
+  color: var(--rc-muted);
+  cursor: pointer;
+}
+
+.rc-auto-check,
+.rc-auto-all input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--rc-teal);
+}
+
 .rc-auto-actions {
   display: flex;
   justify-content: flex-end;

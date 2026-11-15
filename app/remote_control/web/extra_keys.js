@@ -7379,21 +7379,62 @@
     var list = document.createElement("div");
     list.className = "rc-auto-list";
     card.appendChild(list);
+    // Panes left out of the copy, by herdr pane id; a new space starts with all.
+    var skipped = {};
+    var go = null;
+    function chosen(ws) {
+      return ws.panes.filter(function (pane) {
+        return !skipped[pane.id];
+      });
+    }
+    function describe() {
+      var ws = plan[Number(pick.value) || 0];
+      if (!ws) return;
+      var n = chosen(ws).length;
+      // Orange only when something gets closed.
+      note.className = "rc-auto-note" + (ws.closing || !n ? " is-warn" : "");
+      note.textContent = !n
+        ? "Marca al menos un panel para copiar."
+        : "Se creará «" + ws.name + "» en Phone con " + n + (n === 1 ? " pestaña" : " pestañas") +
+          (n < ws.panes.length ? " (de " + ws.panes.length + ")" : "") +
+          ", cada chat abierto de nuevo con su dueño" +
+          (ws.closing ? ". Reemplaza la copia anterior (" + ws.closing + (ws.closing === 1 ? " pestaña" : " pestañas") + ")" : "") +
+          ". El resto de Phone y herdr no se tocan.";
+      if (go) go.disabled = !n;
+      if (all) {
+        all.checked = n === ws.panes.length;
+        all.indeterminate = n > 0 && n < ws.panes.length;
+      }
+    }
+    var allRow = document.createElement("label");
+    allRow.className = "rc-auto-all";
+    var all = document.createElement("input");
+    all.type = "checkbox";
+    var allText = document.createElement("span");
+    allText.textContent = "Todos los paneles";
+    allRow.appendChild(all);
+    allRow.appendChild(allText);
+    card.insertBefore(allRow, list);
     function show() {
       var ws = plan[Number(pick.value) || 0];
       list.innerHTML = "";
+      skipped = {};
       if (!ws) return;
-      var n = ws.panes.length;
-      // Orange only when something gets closed.
-      note.className = "rc-auto-note" + (ws.closing ? " is-warn" : "");
-      note.textContent =
-        "Se creará «" + ws.name + "» en Phone con " + n + (n === 1 ? " pestaña" : " pestañas") +
-        ", cada chat abierto de nuevo con su dueño" +
-        (ws.closing ? ". Reemplaza la copia anterior (" + ws.closing + (ws.closing === 1 ? " pestaña" : " pestañas") + ")" : "") +
-        ". El resto de Phone y herdr no se tocan.";
       ws.panes.forEach(function (pane) {
-        var row = document.createElement("div");
-        row.className = "rc-auto-pane";
+        var row = document.createElement("label");
+        row.className = "rc-auto-pane is-pick";
+        var box = document.createElement("input");
+        box.type = "checkbox";
+        box.className = "rc-auto-check";
+        box.checked = true;
+        box.addEventListener("change", function () {
+          if (box.checked) delete skipped[pane.id];
+          else skipped[pane.id] = true;
+          row.classList.toggle("is-off", !box.checked);
+          describe();
+        });
+        var text = document.createElement("span");
+        text.className = "rc-auto-pane-text";
         var label = document.createElement("span");
         label.className = "rc-auto-pane-label";
         label.textContent = pane.label;
@@ -7401,22 +7442,54 @@
         what.className = "rc-auto-pane-cmd" + (pane.command ? "" : " is-shell");
         what.textContent = (pane.command || "terminal") + " · " + shortPath(pane.cwd) + " · " + profileLabel(pane.owner || "");
         what.title = (pane.command || "terminal") + " · " + pane.cwd;
-        row.appendChild(label);
-        row.appendChild(what);
+        text.appendChild(label);
+        text.appendChild(what);
+        row.appendChild(box);
+        row.appendChild(text);
         list.appendChild(row);
       });
+      describe();
     }
+    all.addEventListener("change", function () {
+      var ws = plan[Number(pick.value) || 0];
+      if (!ws) return;
+      skipped = {};
+      if (!all.checked) {
+        ws.panes.forEach(function (pane) {
+          skipped[pane.id] = true;
+        });
+      }
+      Array.prototype.forEach.call(list.querySelectorAll(".rc-auto-check"), function (box) {
+        box.checked = all.checked;
+        box.parentNode.classList.toggle("is-off", !all.checked);
+      });
+      describe();
+    });
     pick.addEventListener("change", show);
     show();
     var bar = autoActions(
       plan.length
         ? function (cancel, go) {
-            applyAuto(plan[Number(pick.value) || 0], cancel, go);
+            var ws = plan[Number(pick.value) || 0];
+            if (!ws) return;
+            var panes = chosen(ws);
+            if (!panes.length) return;
+            applyAuto(
+              ws,
+              panes.length === ws.panes.length
+                ? null
+                : panes.map(function (pane) {
+                    return pane.id;
+                  }),
+              cancel,
+              go
+            );
           }
         : null
     );
-    var go = bar.querySelector(".rc-auto-go");
+    go = bar.querySelector(".rc-auto-go");
     if (go) go.textContent = "Copiar";
+    describe();
     card.appendChild(bar);
     setTimeout(function () {
       try {
@@ -7544,7 +7617,8 @@
     });
   }
 
-  function applyAuto(ws, cancel, go) {
+  // ``panes``: the herdr pane ids to copy, null for all of them.
+  function applyAuto(ws, panes, cancel, go) {
     if (autoBusy || !ws) return;
     autoBusy = true;
     cancel.disabled = true;
@@ -7561,7 +7635,9 @@
       if (id !== current) disposePane(id);
     });
     var keep = old.indexOf(current) !== -1 ? current : "";
-    wsPost({ op: "herdrApply", workspace: ws.id, keep: keep }).then(function (payload) {
+    var op = { op: "herdrApply", workspace: ws.id, keep: keep };
+    if (panes) op.panes = panes;
+    wsPost(op).then(function (payload) {
       autoBusy = false;
       if (!payload || !payload.ok) {
         go.disabled = false;
