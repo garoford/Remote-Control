@@ -2190,9 +2190,24 @@
     return String(text || "").replace(/\r\n/g, "\n").replace(/\n/g, "\r");
   }
 
+  // The terminal that gets this paste: the live "Ver historial" one or the tab's.
+  function pasteTerm() {
+    return liveView ? liveView.term : window.term;
+  }
+
+  // Like a real terminal: when the program asked for bracketed paste (DECSET
+  // 2004: zsh, bash, claude, codex...), wrap the text so its newlines stay
+  // text instead of acting as Enter after the first line.
+  function bracketPaste(out) {
+    var term = pasteTerm();
+    if (!term || !term.modes || !term.modes.bracketedPasteMode) return out;
+    return "\x1b[200~" + out.replace(/\x1b\[20[01]~/g, "") + "\x1b[201~";
+  }
+
   function sendPaste(text) {
     var out = normalizePaste(text);
     if (!out) return false;
+    out = bracketPaste(out);
     resetMirror();
     holdImeForPaste();
     var i = 0;
@@ -6030,6 +6045,7 @@
     ws.binaryType = "arraybuffer";
     var live = {
       ws: ws,
+      term: term,
       send: function (text) {
         if (ws.readyState !== NativeWS.OPEN || !text) return false;
         try {
