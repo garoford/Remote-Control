@@ -467,10 +467,45 @@ class ClaimTabSizeTests(unittest.TestCase):
         self.assertEqual(result, {"ok": True})
         self.assertFalse(any(c[0] == "resize-window" for c in calls))
 
-    def test_herdr_tab_is_skipped(self):
-        result, calls = self.claim("120\t40\tp\therdr\n", "p")
-        self.assertEqual(result, {"ok": False})
+    def claim_herdr(self, dev: str, sessions: str, cols: int = 100, rows: int = 30) -> tuple[dict, list]:
+        from unittest import mock
+
+        from remote_control import history
+
+        calls = []
+
+        def fake(socket, *args, **kw):
+            calls.append(args)
+            if args[0] == "display-message":
+                out = "120\t40\tpcuenta2\therdr\n"
+            elif args[0] == "list-sessions":
+                out = sessions
+            else:
+                out = ""
+            return subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+
+        with mock.patch.object(history, "_tmux", fake):
+            return history.claim_tab_size("rcabcdefghij", "p", cols, rows, dev=dev), calls
+
+    def test_herdr_tab_sizes_only_this_devices_view(self):
+        sessions = "hv-dabcdefgh1-rcabcdefghij\t\t171x35\nrcabcdefghij\tdzzzzzzzz9\t120x40\n"
+        result, calls = self.claim_herdr("dabcdefgh1", sessions, cols=174, rows=36)
+        self.assertEqual(result, {"ok": True})
+        resizes = [c for c in calls if c[0] == "resize-window"]
+        self.assertEqual(resizes, [("resize-window", "-t", "=hv-dabcdefgh1-rcabcdefghij:", "-x", "174", "-y", "36")])
+
+    def test_herdr_view_same_size_is_not_resized(self):
+        sessions = "hv-dabcdefgh1-rcabcdefghij\t\t100x30\n"
+        result, calls = self.claim_herdr("dabcdefgh1", sessions)
+        self.assertEqual(result, {"ok": True})
         self.assertFalse(any(c[0] == "resize-window" for c in calls))
+
+    def test_herdr_tab_without_a_view_of_this_device_is_skipped(self):
+        sessions = "rcabcdefghij\tdzzzzzzzz9\t120x40\n"
+        for dev in ("dabcdefgh1", ""):
+            result, calls = self.claim_herdr(dev, sessions)
+            self.assertEqual(result, {"ok": False})
+            self.assertFalse(any(c[0] == "resize-window" for c in calls))
 
     def test_bad_size_is_rejected(self):
         result, calls = self.claim("120\t40\tp\tzsh\n", "p", cols=0)
@@ -497,7 +532,7 @@ class HerdrSizeTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, stdout=out, stderr="")
 
         with mock.patch.object(history, "_tmux", fake):
-            self.assertEqual(history.herdr_size("rcabcdefghij", "dabcdefgh1"), {"guest": False})
+            self.assertEqual(history.herdr_size("rcabcdefghij", "dabcdefgh1"), {"guest": False, "view": "237x49"})
         self.assertIn(("refresh-client", "-t", "/dev/pts/6", "-f", "!ignore-size"), calls)
         self.assertIn(("resize-window", "-t", "=hv-dabcdefgh1-rcabcdefghij:", "-x", "237", "-y", "49"), calls)
         # The other device's session is left alone.

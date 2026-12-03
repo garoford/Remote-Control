@@ -502,7 +502,8 @@
         watchOwnSize(pane);
         var follow = guestSize[id] && guestSize[id].follow;
         // The window is not the size this device last asked for: ask again.
-        if (claimed[id] !== info.cols + "x" + info.rows) delete claimed[id];
+        // herdr tabs: its own view's size (info.view), never a size to follow.
+        if (claimed[id] !== (onHerdrTab() ? info.view : info.cols + "x" + info.rows)) delete claimed[id];
         if (info.guest && info.cols > 1 && info.rows > 1) {
           guestSize[id] = { cols: info.cols, rows: info.rows };
           if (term.__rcGuest && term.cols === info.cols && term.rows === info.rows) return;
@@ -4297,8 +4298,10 @@
   // Opening, tapping, scrolling or focusing a tab only watches it: that
   // device keeps showing the driver's size, scaled (pollGuestSize). Typing,
   // or the "Tomar" chip, asks the server to size the window to this screen
-  // (/rc-tab-claim); a resize of the driving screen follows. herdr tabs are
-  // skipped: each device has its own view there.
+  // (/rc-tab-claim); a resize of the driving screen follows. In herdr tabs
+  // each device has its own view: typing sizes only this device's view, so
+  // of its connections (two browser tabs, a reconnect) the one that typed
+  // last gets its screen.
   var CLAIM_DEBOUNCE_MS = 150;
   var drives = {};
   var claimed = {};
@@ -4310,7 +4313,7 @@
   }
 
   function claimSize() {
-    if (document.hidden || onHerdrTab()) return;
+    if (document.hidden) return;
     var pane = currentPane();
     var term = pane && pane.term;
     if (!term || term.__rcGuest || !(term.cols > 1) || !(term.rows > 1)) return;
@@ -4322,6 +4325,7 @@
     claimed[id] = size;
     ownResizeAt[id] = Date.now();
     var query = "tab=" + encodeURIComponent(id) + "&prof=" + encodeURIComponent(profileArg()) + "&cols=" + term.cols + "&rows=" + term.rows;
+    if (onHerdrTab()) query += "&dev=" + encodeURIComponent(deviceId());
     fetch("/rc-tab-claim?" + query, { method: "POST", cache: "no-store" })
       .then(function () {
         // A poll sent before the resize landed must not read it as taken.
@@ -4356,7 +4360,7 @@
   // This device typed in the current tab: stop following, take the size.
   function typedHere() {
     var pane = currentPane();
-    if (!pane || onHerdrTab()) return;
+    if (!pane) return;
     var want = guestSize[pane.id];
     if (want && !want.follow) return;
     if (want) {

@@ -485,6 +485,7 @@ class Sidecar:
                         cols,
                         rows,
                         socket=self.tmux_socket,
+                        dev=(query.get("dev") or [""])[0],
                     ),
                 )
                 return

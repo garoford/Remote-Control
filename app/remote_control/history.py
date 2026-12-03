@@ -504,11 +504,13 @@ def pane_log(tab: str, pane: str, socket: str = TMUX_SOCKET) -> dict:
 CLAIM_MAX = 1000
 
 
-def claim_tab_size(tab: str, prof: str, cols: int, rows: int, socket: str = TMUX_SOCKET) -> dict:
+def claim_tab_size(tab: str, prof: str, cols: int, rows: int, socket: str = TMUX_SOCKET, dev: str = "") -> dict:
     """Resize the tab's window to the screen of the device that typed.
 
-    Only the owner's devices drive it; another profile only watches. herdr
-    tabs are skipped: each device has its own view there (herdr_size).
+    Only the owner's devices drive it; another profile only watches. In a
+    herdr tab each device has its own view (herdr_size): typing there sizes
+    only that device's view, never anyone else's, so whichever of its
+    connections (two browser tabs, a reconnect) typed last gets its screen.
     """
     if not TAB_RE.match(tab or "") or not PROF_RE.match(prof or ""):
         return {"ok": False}
@@ -518,12 +520,47 @@ def claim_tab_size(tab: str, prof: str, cols: int, rows: int, socket: str = TMUX
         socket, "display-message", "-p", "-t", f"={tab}:", "#{window_width}\t#{window_height}\t#{@rc_prof}\t#{pane_current_command}", text=True
     )
     parts = result.stdout.strip().split("\t") if result.returncode == 0 else []
-    if len(parts) < 4 or parts[3] == "herdr" or (parts[2] and parts[2] != prof):
+    if len(parts) >= 4 and parts[3] == "herdr":
+        return _claim_herdr_view(tab, dev, cols, rows, socket)
+    if len(parts) < 4 or (parts[2] and parts[2] != prof):
         return {"ok": False}
     if parts[0] == str(cols) and parts[1] == str(rows):
         # Same size: a resize would make herdr repaint every device for nothing.
         return {"ok": True}
     done = _tmux(socket, "resize-window", "-t", f"={tab}:", "-x", str(cols), "-y", str(rows))
+    return {"ok": done.returncode == 0}
+
+
+def _herdr_view(tab: str, dev: str, socket: str) -> tuple[str, str]:
+    """This device's own herdr session for the tab, and its window size "WxH".
+
+    Its view (hv-<dev>-<tab>), or the tab itself when this device opened it.
+    ("", "") when it has none.
+    """
+    if not DEVICE_RE.match(dev or ""):
+        return "", ""
+    listing = _tmux(socket, "list-sessions", "-F", "#{session_name}\t#{@rc_dev}\t#{window_width}x#{window_height}", text=True)
+    sessions: dict[str, tuple[str, str]] = {}
+    if listing.returncode == 0:
+        for line in listing.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) >= 2:
+                sessions[fields[0]] = (fields[1], fields[2] if len(fields) >= 3 else "")
+    view = f"hv-{dev}-{tab}"
+    if view in sessions:
+        return view, sessions[view][1]
+    if tab in sessions and sessions[tab][0] == dev:
+        return tab, sessions[tab][1]
+    return "", ""
+
+
+def _claim_herdr_view(tab: str, dev: str, cols: int, rows: int, socket: str) -> dict:
+    mine, size = _herdr_view(tab, dev, socket)
+    if not mine:
+        return {"ok": False}
+    if size == f"{cols}x{rows}":
+        return {"ok": True}
+    done = _tmux(socket, "resize-window", "-t", f"={mine}:", "-x", str(cols), "-y", str(rows))
     return {"ok": done.returncode == 0}
 
 
@@ -534,12 +571,7 @@ def herdr_size(tab: str, dev: str, socket: str = TMUX_SOCKET) -> dict:
     nobody's resolution follows anyone else's. A view left following another
     one (ignore-size, from before) gets this screen's size back.
     """
-    if not DEVICE_RE.match(dev or ""):
-        return {"guest": False}
-    listing = _tmux(socket, "list-sessions", "-F", "#{session_name}\t#{@rc_dev}", text=True)
-    sessions = dict(line.split("\t", 1) for line in listing.stdout.splitlines() if "\t" in line) if listing.returncode == 0 else {}
-    view = f"hv-{dev}-{tab}"
-    mine = view if view in sessions else (tab if sessions.get(tab) == dev else "")
+    mine, size = _herdr_view(tab, dev, socket)
     if not mine:
         return {"guest": False}
     clients = _tmux(socket, "list-clients", "-F", "#{client_name}\t#{client_session}\t#{client_width}\t#{client_height}\t#{client_flags}", text=True)
@@ -548,4 +580,7 @@ def herdr_size(tab: str, dev: str, socket: str = TMUX_SOCKET) -> dict:
         if len(cols) >= 5 and cols[1] == mine and "ignore-size" in cols[4].split(","):
             _tmux(socket, "refresh-client", "-t", cols[0], "-f", "!ignore-size")
             _tmux(socket, "resize-window", "-t", f"={mine}:", "-x", cols[2], "-y", cols[3])
-    return {"guest": False}
+            size = f"{cols[2]}x{cols[3]}"
+    # The view's size, so the page can tell when its claim no longer holds
+    # (extra_keys.js). Not cols/rows: herdr views never follow anyone.
+    return {"guest": False, "view": size} if size else {"guest": False}
