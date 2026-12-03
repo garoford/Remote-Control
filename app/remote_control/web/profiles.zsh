@@ -59,6 +59,14 @@ _rc_cli() {
   local cli="$1"
   shift
   local id="" home=""
+  # Cursor's update makes `agent` and `cursor-agent` the same program as
+  # `grok` (Grok Build's agent-host). herdr tells agents apart by the name
+  # they run under, and to it "agent" is Cursor Agent: run it as grok so
+  # herdr (and `rc agents`) see Grok, with Grok's state and prompts.
+  if [[ ( "$cli" == agent || "$cli" == cursor-agent ) && -n "${commands[grok]-}" \
+        && "${commands[$cli]:A}" == "${commands[grok]:A}" ]]; then
+    cli=grok
+  fi
   # Sounds of a Remote Control terminal go to its devices, not this
   # computer's speakers (sound.py records that silent sink).
   if [[ -n "${HERDR_PANE_ID-}" || "${TMUX-}" == */cf-remote,* ]]; then

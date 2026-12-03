@@ -171,6 +171,24 @@ def _cli_name(argv: list[str]) -> str:
     return ""
 
 
+# Cursor's update made `agent` and `cursor-agent` Grok Build's program
+# (profiles.zsh now runs it as grok). One started as "agent" is Grok all the
+# same: tell by the program it runs.
+GROK_ALIASES = ("agent", "cursor-agent")
+
+
+def _is_grok(pid: int) -> bool:
+    try:
+        exe = os.path.realpath(f"/proc/{pid}/exe")
+    except OSError:
+        return False
+    for folder in [*os.environ.get("PATH", "").split(os.pathsep), str(primary_home() / ".local" / "bin")]:
+        grok = os.path.join(folder, "grok") if folder else ""
+        if grok and os.path.exists(grok):
+            return os.path.realpath(grok) == exe
+    return False
+
+
 def find_cli(pane_pid: int) -> tuple[str, int]:
     """(name, pid) of the AI CLI running in a pane (or under its shell), or ("", 0)."""
     queue = [pane_pid]
@@ -179,6 +197,8 @@ def find_cli(pane_pid: int) -> tuple[str, int]:
         pid = queue.pop(0)
         seen += 1
         name = _cli_name(_cmdline(pid))
+        if name in GROK_ALIASES and _is_grok(pid):
+            name = "grok"
         if name:
             return name, pid
         queue.extend(_children(pid))
