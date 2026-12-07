@@ -535,12 +535,13 @@ class SendInputTests(unittest.TestCase):
         return [json.loads(line) for line in proc.stdin.getvalue().splitlines()]
 
     def test_goes_into_that_pane_whatever_herdr_has_focused(self) -> None:
-        with mock.patch.object(herdr.subprocess, "Popen", self.popen):
+        with mock.patch.object(herdr.subprocess, "Popen", self.popen), mock.patch.object(herdr, "pane_size", return_value=(70, 33)):
             self.assertTrue(herdr.send_input("w1:p2", "hola\x1b[D"))
             self.assertTrue(herdr.send_input("w1:p2", "\r"))
         self.assertEqual(len(self.started), 1)
         cmd, proc = self.started[0]
-        self.assertEqual(cmd[1:], ["terminal", "session", "control", "w1:p2", "--takeover"])
+        # At the size it has, never herdr's headless 120x40.
+        self.assertEqual(cmd[1:], ["terminal", "session", "control", "w1:p2", "--takeover", "--cols", "70", "--rows", "33"])
         self.assertEqual(self.written(proc), [{"type": "terminal.input", "text": "hola\x1b[D"}, {"type": "terminal.input", "text": "\r"}])
 
     def test_reuses_the_controller_that_holds_its_size(self) -> None:

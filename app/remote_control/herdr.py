@@ -272,6 +272,37 @@ def _line_seen(line: str, text: str) -> bool:
     return line in text or (len(line) >= 16 and line[:16] in text)
 
 
+def _text_score(boxes: list[dict], ids: list[str]) -> int:
+    total = 0
+    for box, pid in zip(boxes, ids):
+        if box["lines"]:
+            text = _pane_text_cached(pid)
+            total += sum(1 for line in box["lines"] if _line_seen(line, text))
+    return total
+
+
+def _title_holds(boxes: list[dict], ids: list[str], layout: dict, snap: dict) -> bool:
+    """The tab the client's title names is the one on screen: no other tab of
+    the same shape shows the frames' text better.
+
+    The title lags: switching workspaces from herdr's sidebar can leave the
+    old name, and a twin tab (two equal columns) fits its shape as well. Then
+    the marks, the sizes held (hold_pane) and "Ver historial" all went to
+    the other tab's panes.
+    """
+    others = []
+    for lay in snap.get("layouts") or []:
+        if not isinstance(lay, dict) or lay is layout or lay.get("tab_id") == layout.get("tab_id"):
+            continue
+        found = _shape_fit(boxes, _layout_panes(lay), VIEW_TOLERANCE)
+        if found:
+            others.append(found[0])
+    if not others:
+        return True
+    mine = _text_score(boxes, ids)
+    return all(_text_score(boxes, cand) <= mine for cand in others)
+
+
 def _pick_layout(boxes: list[dict], candidates: list[tuple[dict, list[str], float]], dev: str) -> list[str] | None:
     """Which of the layouts with this shape the page is showing.
 
@@ -484,6 +515,8 @@ def pane_marks(raw_boxes: object, viewer: object = None) -> dict:
         # Known tab: its frames are its panes.
         found = _shape_fit(boxes, _layout_panes(layout), VIEW_TOLERANCE)
         ids = found[0] if found else None
+        if ids and not _title_holds(boxes, ids, layout, snap):
+            ids = None
         if not ids:
             # They are not: the title is stale (a new workspace, a title a
             # pane overwrote). Look for the tab by its shape instead.
@@ -696,10 +729,14 @@ def send_input(pane: str, text: str) -> bool:
     with _holds_lock:
         hold = _holds.get(pane)
         if hold is None or hold["proc"].poll() is not None:
+            # At the size it has: a controller without one gets herdr's
+            # headless size (120x40) and the pane reflows ("Ver historial"
+            # typing into a pane its owner's page is not holding).
+            size = pane_size(pane)
+            sized = ["--cols", str(size[0]), "--rows", str(size[1])] if size else []
             try:
-                # No size: the pane keeps the one it has until its owner's page holds it.
                 proc = subprocess.Popen(
-                    [_herdr_bin(), "terminal", "session", "control", pane, "--takeover"],
+                    [_herdr_bin(), "terminal", "session", "control", pane, "--takeover", *sized],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -709,7 +746,8 @@ def send_input(pane: str, text: str) -> bool:
             except OSError:
                 _holds.pop(pane, None)
                 return False
-            hold = {"proc": proc, "size": None, "dev": "", "typed_at": 0.0}
+            # Nobody's: the owner's page takes it over at its next report.
+            hold = {"proc": proc, "size": size, "dev": "", "seen": 0.0, "typed_at": 0.0}
             _holds[pane] = hold
         try:
             hold["proc"].stdin.write(json.dumps({"type": "terminal.input", "text": text}) + "\n")
