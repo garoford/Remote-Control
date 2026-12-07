@@ -5170,10 +5170,14 @@
   // A key or a click on this screen: a herdr pane that appears now (a split,
   // a new tab, by key or with the mouse) is this device's (herdr._maker).
   var actedAt = 0;
+  // It also makes this device the one whose screen sizes its profile's panes
+  // (herdr.hold_pane), as herdr does: dragging a split counts, not only typing.
   ["keydown", "pointerdown"].forEach(function (type) {
     document.addEventListener(
       type,
-      function () {
+      function (ev) {
+        // Not "Ver historial": its copy is scaled, the pane keeps its size.
+        if (liveView || (ev.target && ev.target.closest && ev.target.closest("#rc-log-view"))) return;
         actedAt = Date.now();
       },
       true
@@ -5394,6 +5398,7 @@
       dot.className = "rc-ws-profile-dot rc-pane-mark";
       dot.textContent = (profileLabel(mark.owner) || "?").charAt(0).toUpperCase();
       dot.dataset.pane = mark.pane || "";
+      dot.dataset.box = String(mark.box);
       dot.dataset.owner = mark.owner;
       dot.dataset.locked = mark.locked ? "1" : "";
       dot.classList.toggle("is-locked", !!mark.locked);
@@ -5591,7 +5596,7 @@
       head.appendChild(lockBtn);
       var logBtn = wsButton("", "rc-pop-icon", "Ver historial", function () {
         closeProfilePop();
-        openLogView(lock.kind, lock.target, title.replace(/^Usuario de /, ""));
+        openLogView(lock.kind, lock.target, title.replace(/^Usuario de /, ""), lock.lines);
       });
       logBtn.innerHTML = POP_ICONS.log;
       logBtn.title = "Ver historial";
@@ -6011,6 +6016,7 @@
       } catch (_) {}
     }
     window.removeEventListener("keydown", logViewKey, true);
+    if (view.__rcRefit) window.removeEventListener("resize", view.__rcRefit);
     view.remove();
   }
 
@@ -6078,7 +6084,7 @@
         } catch (_) {}
         if (!msg) return;
         if (msg.blocked) showToast("Bloqueado por " + msg.blocked);
-        if (msg.cols > 1 && msg.rows > 1) fitLive(term, body, msg.cols, msg.rows);
+        if (msg.cols > 1 && msg.rows > 1) fitLive(view, term, body, msg.cols, msg.rows);
         return;
       }
       term.write(new Uint8Array(ev.data));
@@ -6098,19 +6104,117 @@
 
   // The live screen at the terminal's own grid (its programs draw at those
   // positions), the font scaled so it fits this window.
-  function fitLive(term, body, cols, rows) {
-    var rect = body.getBoundingClientRect();
-    var cell = cellOf(term);
-    var font = term.options.fontSize || BASE_FONT;
-    if (cell && rect.width > 20 && rect.height > 20) {
-      var want = Math.min(rect.width / ((cols * cell.width) / font), rect.height / ((rows * cell.height) / font));
-      term.options.fontSize = Math.max(6, Math.min(BASE_FONT, Math.floor(want * 2) / 2));
+  function fitLive(view, term, body, cols, rows) {
+    var zoom = view.__rcZoom;
+    if (zoom) {
+      zoom.cols = cols;
+      zoom.rows = rows;
+      zoom.fit = logFitFont(term, body, cols, rows);
+      applyLogZoom(view);
+    } else if (term.cols !== cols || term.rows !== rows) {
+      term.resize(cols, rows);
     }
-    if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
     term.scrollToBottom();
   }
 
-  function openLogView(kind, target, title) {
+  // The window's zoom: only the font changes, never the grid (the pane keeps
+  // its columns and rows). 1 is "fits the window"; past that the window
+  // scrolls both ways. Buttons, a pinch, or Ctrl + wheel (a trackpad pinch).
+  var LOG_ZOOM_MIN = 0.5;
+  var LOG_ZOOM_MAX = 6;
+  var LOG_FONT_MIN = 3;
+  var LOG_FONT_MAX = 48;
+
+  // The font at which the whole grid (or just its width, without rows) fits.
+  function logFitFont(term, body, cols, rows) {
+    var rect = body.getBoundingClientRect();
+    var cell = cellOf(term);
+    var font = term.options.fontSize || BASE_FONT;
+    if (!cell || rect.width < 20 || rect.height < 20) return font;
+    // The body's padding and room for a scrollbar.
+    var w = rect.width - 16;
+    var h = rect.height - 16;
+    var want = w / ((cols * cell.width) / font);
+    if (rows) want = Math.min(want, h / ((rows * cell.height) / font));
+    return Math.max(LOG_FONT_MIN, Math.min(BASE_FONT, Math.floor(want * 2) / 2));
+  }
+
+  function applyLogZoom(view) {
+    var zoom = view.__rcZoom;
+    var term = view.__rcTerm;
+    if (!zoom || !term) return;
+    zoom.level = Math.max(LOG_ZOOM_MIN, Math.min(LOG_ZOOM_MAX, zoom.level));
+    var font = Math.max(LOG_FONT_MIN, Math.min(LOG_FONT_MAX, Math.round(zoom.fit * zoom.level * 2) / 2));
+    if (term.options.fontSize !== font) term.options.fontSize = font;
+    if (zoom.cols > 1 && zoom.rows > 1 && (term.cols !== zoom.cols || term.rows !== zoom.rows)) term.resize(zoom.cols, zoom.rows);
+    if (zoom.label) zoom.label.textContent = Math.abs(zoom.level - 1) < 0.01 ? "Ajustar" : Math.round(zoom.level * 100) + "%";
+    view.classList.toggle("is-zoomed", zoom.level > 1.01);
+  }
+
+  function zoomLogBy(view, factor) {
+    var zoom = view.__rcZoom;
+    if (!zoom) return;
+    zoom.level *= factor;
+    // Snap back to "fits" when passing near it.
+    if (Math.abs(zoom.level - 1) < 0.06) zoom.level = 1;
+    applyLogZoom(view);
+  }
+
+  function armLogZoom(view, body) {
+    var pinch = null;
+    var frame = 0;
+    function dist(t) {
+      var dx = t[0].clientX - t[1].clientX;
+      var dy = t[0].clientY - t[1].clientY;
+      return Math.sqrt(dx * dx + dy * dy) || 1;
+    }
+    function paint() {
+      frame = 0;
+      applyLogZoom(view);
+    }
+    body.addEventListener(
+      "touchstart",
+      function (ev) {
+        if (ev.touches.length !== 2 || !view.__rcZoom) return;
+        pinch = { d: dist(ev.touches), level: view.__rcZoom.level };
+        ev.preventDefault();
+        ev.stopPropagation();
+      },
+      { capture: true, passive: false }
+    );
+    body.addEventListener(
+      "touchmove",
+      function (ev) {
+        if (!pinch || ev.touches.length !== 2 || !view.__rcZoom) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        view.__rcZoom.level = pinch.level * (dist(ev.touches) / pinch.d);
+        if (!frame) frame = requestAnimationFrame(paint);
+      },
+      { capture: true, passive: false }
+    );
+    body.addEventListener(
+      "touchend",
+      function (ev) {
+        if (pinch && ev.touches.length < 2) pinch = null;
+      },
+      true
+    );
+    body.addEventListener(
+      "wheel",
+      function (ev) {
+        if (!ev.ctrlKey || !view.__rcZoom) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        zoomLogBy(view, Math.exp(-ev.deltaY * 0.01));
+      },
+      { capture: true, passive: false }
+    );
+  }
+
+  // ``lines``: what the clicked frame shows, to check the pane by
+  // (herdr.which_pane); without them the target is taken as is.
+  function openLogView(kind, target, title, lines) {
     closeLogView();
     var view = document.createElement("div");
     view.id = "rc-log-view";
@@ -6125,6 +6229,26 @@
     name.className = "rc-log-title";
     name.textContent = "Historial · " + title;
     head.appendChild(name);
+    var zoom = { level: 1, fit: BASE_FONT, cols: 0, rows: 0, label: null };
+    view.__rcZoom = zoom;
+    var zoomBox = document.createElement("div");
+    zoomBox.className = "rc-log-zoom";
+    zoomBox.appendChild(
+      wsButton("−", "rc-log-zoom-btn", "Alejar (la resolución no cambia)", function () {
+        zoomLogBy(view, 1 / 1.25);
+      })
+    );
+    zoom.label = wsButton("Ajustar", "rc-log-zoom-btn rc-log-zoom-fit", "Ajustar a la ventana", function () {
+      zoom.level = 1;
+      applyLogZoom(view);
+    });
+    zoomBox.appendChild(zoom.label);
+    zoomBox.appendChild(
+      wsButton("+", "rc-log-zoom-btn", "Acercar (la resolución no cambia)", function () {
+        zoomLogBy(view, 1.25);
+      })
+    );
+    head.appendChild(zoomBox);
     head.appendChild(
       wsButton("✕", "rc-log-close", "Cerrar", function () {
         closeLogView();
@@ -6144,8 +6268,36 @@
     });
     (document.body || document.documentElement).appendChild(view);
     window.addEventListener("keydown", logViewKey, true);
-    var query = (kind === "pane" ? "pane=" : "tab=") + encodeURIComponent(target);
-    fetch("/rc-log?" + query, { cache: "no-store" })
+    armLogZoom(view, body);
+    view.__rcRefit = function () {
+      var term = view.__rcTerm;
+      if (!term || !(zoom.cols > 1)) return;
+      zoom.fit = logFitFont(term, body, zoom.cols, zoom.rows || 0);
+      applyLogZoom(view);
+    };
+    window.addEventListener("resize", view.__rcRefit);
+    var which =
+      kind === "pane" && Array.isArray(lines) && lines.length
+        ? fetch("/rc-pane-which", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pane: target, lines: lines }),
+          })
+            .then(function (resp) {
+              return resp.json();
+            })
+            .then(function (res) {
+              return (res && res.ok && res.pane) || target;
+            })
+            .catch(function () {
+              return target;
+            })
+        : Promise.resolve(target);
+    which
+      .then(function (found) {
+        target = found;
+        return fetch("/rc-log?" + (kind === "pane" ? "pane=" : "tab=") + encodeURIComponent(target), { cache: "no-store" });
+      })
       .then(function (resp) {
         return resp.json();
       })
@@ -6184,15 +6336,13 @@
         } catch (_) {}
         // Its own columns, the font scaled so they fit across this screen.
         var rect = body.getBoundingClientRect();
+        zoom.fit = logFitFont(term, body, cols, 0);
+        term.options.fontSize = zoom.fit;
         var cell = cellOf(term);
-        var font = term.options.fontSize || BASE_FONT;
-        if (cell && rect.width > 20) {
-          var want = Math.floor((rect.width / ((cols * cell.width) / font)) * 2) / 2;
-          term.options.fontSize = Math.max(6, Math.min(BASE_FONT, want));
-          cell = cellOf(term) || cell;
-        }
-        var rows = Math.max(4, Math.floor(rect.height / ((cell && cell.height) || 17)));
-        term.resize(cols, rows);
+        var rows = Math.max(4, Math.floor((rect.height - 16) / ((cell && cell.height) || 17)));
+        zoom.cols = cols;
+        zoom.rows = rows;
+        applyLogZoom(view);
         term.write(res.text.replace(/\r?\n/g, "\r\n") + "\r\n", function () {
           term.scrollToBottom();
           goLive(view, term, body, kind, target);
@@ -6201,6 +6351,22 @@
       .catch(function () {
         note.textContent = "No se pudo leer el historial";
       });
+  }
+
+  // What the frame behind a mark shows right now: "Ver historial" checks
+  // the pane by it (herdr.which_pane), the mark may be a twin tab's.
+  function boxLinesNow(index) {
+    var box = paneMarks.boxes && paneMarks.boxes[Number(index)];
+    var term = xterm();
+    if (!box || !term || !term.buffer) return [];
+    var cells = screenCells(term);
+    var lines = [];
+    for (var y = box.y + 1; y < box.y + box.h - 1 && lines.length < 8; y++) {
+      var row = cells[y] || [];
+      var text = row.slice(box.x + 1, box.x + box.w - 1).join("").replace(/\s+/g, " ").trim();
+      if (text.length >= 4) lines.push(text);
+    }
+    return lines;
   }
 
   function openPaneOwnerPop(dot) {
@@ -6214,7 +6380,7 @@
       function (id) {
         setPaneOwner(pane, id);
       },
-      { kind: "pane", target: pane, locked: dot.dataset.locked === "1" }
+      { kind: "pane", target: pane, locked: dot.dataset.locked === "1", lines: boxLinesNow(dot.dataset.box) }
     );
   }
 

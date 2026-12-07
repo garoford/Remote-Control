@@ -532,6 +532,17 @@ class Sidecar:
                     req = {}
                 self._json(conn, pane_marks(req.get("boxes"), req.get("viewer")))
                 return
+            if path == "/rc-pane-which" and method == "POST":
+                from remote_control.herdr import which_pane
+
+                try:
+                    req = json.loads(body.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, ValueError):
+                    req = {}
+                if not isinstance(req, dict):
+                    req = {}
+                self._json(conn, which_pane(req.get("pane"), req.get("lines")))
+                return
             if path == "/rc-tab-owner" and method == "POST":
                 from remote_control.herdr import set_tab_owner
 

@@ -4369,7 +4369,49 @@ html.rc-is-empty #rc-net-badge {
   flex: 1 1 auto;
   min-height: 0;
   padding: 6px;
-  overflow: hidden;
+  /* Zoomed in, the terminal is bigger than the window: scroll both ways.
+     The grid never changes (extra_keys.js applyLogZoom). */
+  overflow: auto;
+  overscroll-behavior: contain;
+  /* Pinch is the window's zoom, not the page's. */
+  touch-action: pan-x pan-y;
+}
+
+/* As wide as its grid, so the window scrolls sideways to its right edge. */
+.rc-log-body .xterm {
+  display: inline-block;
+  vertical-align: top;
+}
+
+.rc-log-zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.rc-log-zoom-btn {
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--rc-muted);
+  font: 600 15px/1 ui-sans-serif, system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.rc-log-zoom-fit {
+  min-width: 64px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-log-zoom-btn:hover,
+.rc-log-zoom-btn:focus-visible {
+  background: rgb(var(--rc-text-rgb) / 0.08);
+  color: var(--rc-text);
 }
 
 .rc-log-note {

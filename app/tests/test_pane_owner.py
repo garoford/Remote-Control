@@ -244,6 +244,22 @@ class HoldPaneTests(unittest.TestCase):
         self.assertTrue(herdr.hold_pane("w1:p1", 40, 20, "dzzzzzzzz9", 200.0))
         self.assertEqual(herdr._holds["w1:p1"]["dev"], "dzzzzzzzz9")
 
+    def test_a_device_that_stopped_reporting_gives_the_size_up(self) -> None:
+        herdr.hold_pane("w1:p1", 19, 30, "dphone0001", 500.0)
+        # The phone typed last, but its page has been gone for a while.
+        herdr._holds["w1:p1"]["seen"] -= herdr.HOLD_STALE_S + 1
+        self.assertTrue(herdr.hold_pane("w1:p1", 80, 36, "dlaptop001", 100.0))
+        self.assertEqual(herdr._holds["w1:p1"]["dev"], "dlaptop001")
+        self.assertEqual(herdr._holds["w1:p1"]["size"], (80, 36))
+
+    def test_a_click_counts_like_typing(self) -> None:
+        boxes = [{"x": 0, "y": 0, "w": 62, "h": 43, "lines": []}]
+        herdr.hold_pane("w1:p1", 19, 30, "dphone0001", herdr.time.time() - 60)
+        # Typed long ago here, but clicked (dragged the split) just now.
+        viewer = {"prof": "p", "dev": "dlaptop001", "single": False, "idle_ms": 864e5, "acted_ms": 0}
+        herdr._hold_owned(boxes, ["w1:p1"], {"w1:p1": ""}, viewer)
+        self.assertEqual(herdr._holds["w1:p1"]["dev"], "dlaptop001")
+
     def test_only_the_owners_panes_are_held(self) -> None:
         boxes = [{"x": 0, "y": 0, "w": 62, "h": 43, "lines": []}, {"x": 62, "y": 0, "w": 62, "h": 22, "lines": []}]
         viewer = {"prof": "pcuenta2", "dev": "dabcdefgh1", "single": False, "idle_ms": 0}

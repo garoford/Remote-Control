@@ -419,6 +419,46 @@ def device_view(dev: str, tab: str, snap: dict) -> dict | None:
     return next((lay for lay in snap.get("layouts") or [] if isinstance(lay, dict) and lay.get("tab_id") == active), None)
 
 
+def which_pane(pane: object, raw_lines: object) -> dict:
+    """The herdr pane showing these lines: ``pane`` (a mark's) unless its text
+    does not match and another pane's does.
+
+    A mark is only as right as the guess behind it: with a stale client
+    title, frames are matched by shape, and twin layouts (two equal columns)
+    in other tabs fit as well. "Ver historial" must open what the person
+    clicked, so the frame's own text decides.
+    """
+    pane = pane if isinstance(pane, str) and PANE_RE.match(pane) else ""
+    lines = []
+    if isinstance(raw_lines, list):
+        for t in raw_lines[:MARK_LINES]:
+            text = EDGE_GLYPHS_RE.sub("", " ".join(str(t).split()))[:200]
+            if len(text) >= 4:
+                lines.append(text)
+    if not lines:
+        return {"ok": bool(pane), "pane": pane}
+    snap = (_api("api", "snapshot") or {}).get("snapshot")
+    live = [p["pane_id"] for p in (snap or {}).get("panes") or [] if isinstance(p, dict) and isinstance(p.get("pane_id"), str)]
+
+    def score(pid: str) -> int:
+        text = _pane_text_cached(pid)
+        return sum(1 for line in lines if _line_seen(line, text))
+
+    mine = score(pane) if pane in live else -1
+    if mine >= len(lines):
+        return {"ok": True, "pane": pane}
+    best, top = pane, mine
+    for pid in live:
+        if pid == pane:
+            continue
+        got = score(pid)
+        if got > top:
+            best, top = pid, got
+    if top <= 0:
+        return {"ok": bool(pane), "pane": pane}
+    return {"ok": True, "pane": best}
+
+
 def pane_marks(raw_boxes: object, viewer: object = None) -> dict:
     """Owner profile of each pane frame the page sees ("" is the primary user).
 
@@ -495,7 +535,12 @@ PROF_ARG_RE = re.compile(r"^p([a-z0-9][a-z0-9_-]{0,31})?$")
 DEVICE_ID_RE = re.compile(r"^d[a-z0-9]{8,32}$")
 HOLD_MIN = (10, 3)
 HOLD_MAX = (1000, 500)
-# Two devices of the owner on screen: the one typed on last sets the size.
+# Two devices of the owner on screen: the one used last (a key, a click, a
+# drag of a split: herdr's own rule) sets the size. A device whose page stopped
+# reporting (closed, hidden, on another tab) for HOLD_STALE_S no longer
+# keeps it: any device showing the pane takes it, or its size stays stuck
+# at a phone's that left days ago. Pages report every 1.5 s.
+HOLD_STALE_S = 8.0
 _holds: dict[str, dict] = {}
 _holds_lock = threading.Lock()
 
@@ -587,7 +632,7 @@ def _hold_owned(boxes: list[dict], ids: list[str], owners: dict[str, str], viewe
     if not PROF_ARG_RE.match(prof) or not DEVICE_ID_RE.match(dev):
         return
     try:
-        idle_ms = max(0, int(viewer.get("idle_ms") or 0))
+        idle_ms = max(0, int(viewer.get("acted_ms", viewer.get("idle_ms")) or 0))
     except (TypeError, ValueError):
         idle_ms = 0
     typed_at = time.time() - idle_ms / 1000
@@ -605,16 +650,18 @@ def hold_pane(pane: str, cols: int, rows: int, dev: str, typed_at: float) -> boo
     with _holds_lock:
         hold = _holds.get(pane)
         alive = hold is not None and hold["proc"].poll() is None
-        if alive and hold["dev"] != dev and typed_at <= hold["typed_at"]:
+        now = time.time()
+        stale = alive and now - hold.get("seen", 0.0) > HOLD_STALE_S
+        if alive and hold["dev"] != dev and typed_at <= hold["typed_at"] and not stale:
             return False
         if alive and hold["size"] == (cols, rows):
-            hold.update(dev=dev, typed_at=max(typed_at, hold["typed_at"]) if hold["dev"] == dev else typed_at)
+            hold.update(dev=dev, seen=now, typed_at=max(typed_at, hold["typed_at"]) if hold["dev"] == dev else typed_at)
             return False
         if alive:
             try:
                 hold["proc"].stdin.write(json.dumps({"type": "terminal.resize", "cols": cols, "rows": rows}) + "\n")
                 hold["proc"].stdin.flush()
-                hold.update(size=(cols, rows), dev=dev, typed_at=typed_at)
+                hold.update(size=(cols, rows), dev=dev, seen=now, typed_at=typed_at)
                 return True
             except (OSError, ValueError):
                 _stop(hold)
@@ -630,7 +677,7 @@ def hold_pane(pane: str, cols: int, rows: int, dev: str, typed_at: float) -> boo
         except OSError:
             _holds.pop(pane, None)
             return False
-        _holds[pane] = {"proc": proc, "size": (cols, rows), "dev": dev, "typed_at": typed_at}
+        _holds[pane] = {"proc": proc, "size": (cols, rows), "dev": dev, "seen": now, "typed_at": typed_at}
         return True
 
 
