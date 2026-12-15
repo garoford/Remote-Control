@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -468,6 +469,33 @@ class ProxyAssetTests(unittest.TestCase):
             json.dumps({"password": password}).encode(),
             {"Content-Type": "application/json", "Host": host},
         )
+
+    def test_planner_local_session(self) -> None:
+        port = self._start_gated()
+        path = "/rc-planner-local"
+        origin = "https://planner.example.test"
+        headers = {"Origin": origin, "X-Planner-Addon": "rc"}
+        denied = self._exchange(port, "GET", path, headers={"Origin": "https://unrelated.invalid"})
+        self.assertEqual(denied.status, 403)
+        self.assertIsNone(denied.getheader("Access-Control-Allow-Origin"))
+        with patch("remote_control.proxy._planner_port", return_value=5175), patch(
+            "remote_control.devlocal.payload", return_value={"items": [{"port": 5175, "web": True, "cwd": "private"}]}
+        ), patch("remote_control.devlocal.stop") as stop:
+            pre = self._exchange(port, "OPTIONS", path, headers=headers)
+            self.assertEqual(pre.status, 204)
+            self.assertEqual(pre.getheader("Access-Control-Allow-Origin"), origin)
+            self.assertEqual(pre.getheader("Access-Control-Allow-Credentials"), "true")
+            self.assertEqual(self._exchange(port, "GET", path, headers=headers).status, 401)
+            action = b'{"op":"stop","port":5175}'
+            self.assertEqual(self._exchange(port, "POST", path, action, headers).status, 401)
+            headers["Cookie"] = self._login(port, "s3cret").getheader("Set-Cookie").split(";")[0]
+            res = self._exchange(port, "GET", path, headers=headers)
+            self.assertEqual(res.status, 200)
+            entry = json.loads(res.read())["items"][0]
+            self.assertEqual(entry["port"], 5175)
+            self.assertNotIn("cwd", entry)
+            self.assertEqual(self._exchange(port, "POST", path, action, headers).status, 409)
+            stop.assert_not_called()
 
     def test_gate_blocks_until_password(self) -> None:
         port = self._start_gated()

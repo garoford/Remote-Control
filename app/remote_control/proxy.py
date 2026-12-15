@@ -412,6 +412,9 @@ class Sidecar:
             if hosted is not None:
                 self._serve_dev_host(conn, method, header, body, headers, raw_target, hosted)
                 return
+            if path == "/rc-planner-local":
+                self._serve_planner_local(conn, method, headers, body)
+                return
             if self.gate is not None and not self.gate.cookie_ok(headers.get("cookie", "")):
                 self._serve_gated(conn, method, path, body, headers)
                 return
@@ -1613,7 +1616,60 @@ class Sidecar:
     def _own_ports(self) -> set[int]:
         return {self.listen_port, self.upstream_port}
 
-    def _serve_local(self, conn: socket.socket, method: str, body: bytes, query: dict[str, list[str]]) -> None:
+    def _serve_planner_local(self, conn: socket.socket, method: str, headers: dict[str, str], body: bytes) -> None:
+        """Allow only this machine's published Planner to use a signed-in RC session."""
+        origin = headers.get("origin", "")
+        port = _planner_port(origin)
+        if not port or method not in ("OPTIONS", "GET", "POST"):
+            conn.sendall(_http_response("403 Forbidden", b"", "text/plain"))
+            return
+        cors = [
+            ("Cache-Control", "no-store"), ("Vary", "Origin"),
+            ("Access-Control-Allow-Origin", origin), ("Access-Control-Allow-Credentials", "true"),
+            ("Access-Control-Allow-Methods", "GET, POST"), ("Access-Control-Allow-Headers", "Content-Type, X-Planner-Addon"),
+        ]
+        def reply(data: dict, status: str = "200 OK") -> None:
+            if "items" in data:
+                fields = ("name", "port", "dev", "addr", "share", "web", "down")
+                data = {"items": [{k: e.get(k) for k in fields} for e in data["items"]], "error": data.get("error", "")}
+            conn.sendall(_http_response(status, json.dumps(data).encode(), "application/json", cors))
+
+        if method == "OPTIONS":
+            conn.sendall(_http_response("204 No Content", b"", "text/plain", cors))
+            return
+        if not self.gate or not self.gate.cookie_ok(headers.get("cookie", "")):
+            reply({"error": "Inicia sesión en Remote Control."}, "401 Unauthorized")
+            return
+        if headers.get("x-planner-addon") != "rc":
+            reply({"error": "Solicitud no válida."}, "403 Forbidden")
+            return
+        if method == "POST":
+            try:
+                req = json.loads(body)
+            except (ValueError, UnicodeError):
+                req = None
+            if not isinstance(req, dict) or type(req.get("port")) is not int or req.get("op") not in ("share", "stop", "tunnel"):
+                reply({"error": "Acción no válida."}, "400 Bad Request")
+                return
+            target = req["port"]
+            entry = next((e for e in devlocal.payload(self._own_ports(), fresh=True)["items"] if e["port"] == target), None)
+            if (
+                not entry or target in self._own_ports()
+                or (req["op"] == "stop" and (target == port or not entry["web"]))
+                or (not entry["web"] and (req.get("on") or not entry["share"]))
+            ):
+                reply({"error": "Entorno no disponible."}, "409 Conflict")
+                return
+            if req["op"] != "stop" and type(req.get("on")) is not bool:
+                reply({"error": "Acción no válida."}, "400 Bad Request")
+                return
+            body = json.dumps({**req, "addr": entry["addr"], "label": entry["name"]}).encode()
+        self._serve_local(conn, method, body, {"fresh": ["1"]}, reply)
+
+    def _serve_local(self, conn: socket.socket, method: str, body: bytes, query: dict[str, list[str]], reply=None) -> None:
+        if reply is None:
+            def reply(data, status="200 OK"):
+                self._json(conn, data, status)
         if method == "POST":
             try:
                 req = json.loads(body.decode("utf-8") or "{}")
@@ -1625,22 +1681,22 @@ class Sidecar:
             except (TypeError, ValueError):
                 port = 0
             if not 0 < port < 65536:
-                self._json(conn, {"ok": False, "error": "Puerto no válido"}, "400 Bad Request")
+                reply({"ok": False, "error": "Puerto no válido"}, "400 Bad Request")
                 return
             if req.get("op") == "stop":
                 error = devlocal.stop(port, self._own_ports())
-                self._json(conn, {**devlocal.payload(self._own_ports(), fresh=True), "ok": not error, "error": error})
+                reply({**devlocal.payload(self._own_ports(), fresh=True), "ok": not error, "error": error})
                 return
             if req.get("op") == "tunnel":
                 error = devlocal.share_tunnel(
                     port, bool(req.get("on")), str(req.get("label") or "")[:60], str(req.get("addr") or "127.0.0.1"), proxy_port=self.listen_port
                 )
-                self._json(conn, {**devlocal.payload(self._own_ports()), "ok": not error, "error": error})
+                reply({**devlocal.payload(self._own_ports()), "ok": not error, "error": error})
                 return
             devlocal.share(
                 port, bool(req.get("on")), str(req.get("label") or "")[:60], str(req.get("addr") or "127.0.0.1"), proxy_port=self.listen_port
             )
-        self._json(conn, devlocal.payload(self._own_ports(), fresh=(query.get("fresh") or [""])[0] == "1"))
+        reply(devlocal.payload(self._own_ports(), fresh=(query.get("fresh") or [""])[0] == "1"))
 
     def _serve_dev_host(
         self,
@@ -1799,6 +1855,36 @@ class Sidecar:
                 upstream.close()
             except OSError:
                 pass
+
+
+def _planner_port(origin: str) -> int:
+    """Check the exact HTTPS publication and the process currently serving it."""
+    base = devlocal.subdomain_base().lower()
+    if not base or not origin.endswith("." + base) or not origin.startswith("https://"):
+        return 0
+    host = origin[len("https://"):]
+    if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-.:" for ch in host):
+        return 0
+    share = devlocal.share_for_host(_host_name(host))
+    if not share:
+        return 0
+    _, item = share
+    if item["kind"] != "sub" or item["url"].rstrip("/") != origin:
+        return 0
+    for listener in devlocal.listening():
+        if listener["port"] != item["port"] or listener["addr"] != item["addr"]:
+            continue
+        pid = listener["pid"]
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
+            if len(args) < 2 or Path(args[0]).name not in ("node", "nodejs"):
+                continue
+            script = (Path(f"/proc/{pid}/cwd") / args[1]).resolve(strict=True)
+            if script.name == "server.js" and (script.parent / "addons/rc-local.js").is_file():
+                return item["port"]
+        except (OSError, UnicodeError):
+            continue
+    return 0
 
 
 def _host_name(host: str) -> str:
