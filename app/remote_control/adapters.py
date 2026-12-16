@@ -691,7 +691,7 @@ def _worth_asking(name: str) -> bool:
 
 def candidates() -> set[str]:
     """Programs running in tabs and herdr panes that may be new AI CLIs."""
-    from .agents import _herdr
+    from .agents import herdr_agents
     from .history import TMUX_SOCKET, _tmux
     from .workspaces import foreground_argv
 
@@ -701,15 +701,8 @@ def candidates() -> set[str]:
         parts = line.split("\t")
         if len(parts) == 2 and parts[1].isdigit() and not parts[0].startswith("hv-"):
             names.add(_name_of(foreground_argv(int(parts[1]))))
-    for pane in ((_herdr("pane", "list") or {}).get("panes") or []):
-        if not isinstance(pane, dict) or not pane.get("pane_id"):
-            continue
-        # herdr's own agent names are not command names (its "cursor" is
-        # Cursor Agent's `agent`): the process in the foreground is what counts.
-        info = (_herdr("pane", "process-info", "--pane", pane["pane_id"]) or {}).get("process_info") or {}
-        shell = info.get("shell_pid")
-        if isinstance(shell, int) and shell > 0:
-            names.add(_name_of(foreground_argv(shell)))
+    # The same scan also refreshes the read-only inventory for sandboxed CLIs.
+    herdr_agents(candidates=names)
     return {n for n in names if _worth_asking(n)}
 
 

@@ -24,13 +24,14 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import adapters, profiles
 from .history import TMUX_SOCKET, close_session
-from .workspaces import PROFILE_CLIS, PROFILE_RE, _children, _cmdline, change_workspaces, open_tab_beside
+from .workspaces import PROFILE_CLIS, PROFILE_RE, _children, _cmdline, change_workspaces, foreground_argv, open_tab_beside
 
 AGENT_CLIS = PROFILE_CLIS
 NOTES_KEEP = 200
@@ -55,14 +56,29 @@ def notes_file() -> Path:
 
 def _run(cmd: list[str], timeout: float = 5) -> subprocess.CompletedProcess | None:
     env = {**os.environ, "HOME": str(primary_home()), "HERDR_SOCKET_PATH": herdr_socket()}
+    # The proxy's non-interactive PATH often omits herdr's install directory.
+    if cmd[0] == "herdr":
+        env["PATH"] = env.get("PATH", os.defpath) + os.pathsep + str(primary_home() / ".local" / "bin")
     try:
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    except PermissionError as exc:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=str(exc))
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
-def _herdr(*args: str) -> dict | None:
+def _check_access(out: subprocess.CompletedProcess | None, service: str, denied: list[str] | None) -> None:
+    # Both clients return a failed command with EPERM in Codex's sandbox.
+    # An absent server is normal on machines using only the other service.
+    if denied is not None and out and out.returncode and re.search(
+        r"permission\s*denied|operation not permitted|EACCES|EPERM", out.stderr or "", re.I
+    ):
+        denied.append(service)
+
+
+def _herdr(*args: str, denied: list[str] | None = None) -> dict | None:
     out = _run(["herdr", *args])
+    _check_access(out, "herdr", denied)
     if not out or out.returncode != 0:
         return None
     try:
@@ -72,8 +88,9 @@ def _herdr(*args: str) -> dict | None:
     return data.get("result") if isinstance(data, dict) else None
 
 
-def _tmux(*args: str, socket: str = TMUX_SOCKET) -> str:
+def _tmux(*args: str, socket: str = TMUX_SOCKET, denied: list[str] | None = None) -> str:
     out = _run(["tmux", "-L", socket, *args])
+    _check_access(out, "tmux", denied)
     return out.stdout if out and out.returncode == 0 else ""
 
 
@@ -182,6 +199,9 @@ def _is_grok(pid: int) -> bool:
         exe = os.path.realpath(f"/proc/{pid}/exe")
     except OSError:
         return False
+    # Self-updates move the symlink while existing sessions keep the old build.
+    if re.search(r"/\.grok/downloads/agent-host-[^/]+$", exe):
+        return True
     for folder in [*os.environ.get("PATH", "").split(os.pathsep), str(primary_home() / ".local" / "bin")]:
         grok = os.path.join(folder, "grok") if folder else ""
         if grok and os.path.exists(grok):
@@ -196,7 +216,11 @@ def find_cli(pane_pid: int) -> tuple[str, int]:
     while queue and seen < 32:
         pid = queue.pop(0)
         seen += 1
-        name = _cli_name(_cmdline(pid))
+        argv = _cmdline(pid)
+        if argv and os.path.basename(argv[0]) == "herdr":
+            # The tmux tab hosting herdr is not a second copy of its first CLI.
+            continue
+        name = _cli_name(argv)
         if name in GROK_ALIASES and _is_grok(pid):
             name = "grok"
         if name:
@@ -205,28 +229,124 @@ def find_cli(pane_pid: int) -> tuple[str, int]:
     return "", 0
 
 
-def herdr_agents() -> list[dict]:
-    result = _herdr("agent", "list") or {}
+def _pane_cli(info: dict, native: bool) -> tuple[str, int]:
+    # A background job, or a command like "less claude", is not an agent
+    # at this terminal. Prefer the foreground processes reported by herdr.
+    if "foreground_processes" in info:
+        for proc in info.get("foreground_processes") or []:
+            if not isinstance(proc, dict):
+                continue
+            pid = proc.get("pid")
+            if not isinstance(pid, int) or pid <= 0:
+                continue
+            name = adapters._name_of(proc.get("argv") or _cmdline(pid))
+            if name in GROK_ALIASES and _is_grok(pid):
+                return "grok", pid
+            if name in AGENT_CLIS or name == "grok" or name in adapters.known():
+                return name, pid
+        if not native:
+            return "", 0
+    shell = info.get("shell_pid")
+    return find_cli(shell) if isinstance(shell, int) and shell > 0 else ("", 0)
+
+
+def herdr_agents(denied: list[str] | None = None, *, candidates: set[str] | None = None) -> list[dict]:
+    # "agent list" skips CLIs without a native herdr integration. Pane
+    # records carry the same labels and status for the ones it recognizes.
+    result = _herdr("pane", "list", denied=denied)
+    if result is None:
+        if denied and "herdr" in denied:
+            return []
+        result = _herdr("agent", "list", denied=denied) or {}
     out = []
-    for a in result.get("agents") or []:
+    for a in result.get("panes", result.get("agents")) or []:
         if not isinstance(a, dict) or not a.get("pane_id"):
             continue
         info = (_herdr("pane", "process-info", "--pane", a["pane_id"]) or {}).get("process_info") or {}
         shell = info.get("shell_pid")
-        cli_pid = find_cli(shell)[1] if isinstance(shell, int) else 0
+        if candidates is not None and isinstance(shell, int) and shell > 0:
+            candidates.add(adapters._name_of(foreground_argv(shell)))
+        native = a.get("agent")
+        cli, cli_pid = _pane_cli(info, bool(native))
+        if not native and not cli:
+            continue
         owner = owner_of(cli_pid) if cli_pid else ""
         out.append(
             {
                 "id": a["pane_id"],
                 "where": "herdr",
-                "cli": str(a.get("agent") or ""),
-                "name": str(a.get("name") or a.get("terminal_title_stripped") or ""),
+                "cli": "grok" if cli == "grok" else str(native or cli),
+                "name": str(a.get("name") or a.get("label") or a.get("terminal_title_stripped") or ""),
+                **({} if native else {"discovery": "process"}),
                 "owner": owner,
                 "cwd": str(a.get("foreground_cwd") or a.get("cwd") or ""),
-                "status": str(a.get("agent_status") or ""),
+                "status": str(a.get("agent_status") or "unknown"),
                 "pid": cli_pid,
             }
         )
+    if "panes" in result:
+        _save_inventory(out)
+    return out
+
+
+_INVENTORY_FIELDS = ("id", "cli", "owner", "cwd", "pid")
+
+
+def _inventory_path() -> Path:
+    return primary_home() / ".cache" / "remote-control" / "herdr-agents.json"
+
+
+def _foreground_start(pid: int) -> str:
+    """Linux start ticks distinguish a live CLI from a reused PID."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        # state, ppid, pgrp, session, tty_nr, tpgid ... starttime
+        if fields[0] not in ("Z", "X", "T") and fields[2] == fields[5] and fields[4] != "0":
+            return fields[19]
+    except (OSError, ValueError, IndexError):
+        pass
+    return ""
+
+
+def _save_inventory(agents: list[dict]) -> None:
+    """Share only discovery metadata, never terminal titles, prompts or screens."""
+    rows = []
+    for agent in agents:
+        start = agent["pid"] and _foreground_start(agent["pid"])
+        if start:
+            rows.append({k: agent[k] for k in _INVENTORY_FIELDS} | {"start": start})
+    path = _inventory_path()
+    tmp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(rows, tmp)
+        tmp_path.replace(path)
+    except OSError:
+        # A read-only HOME must not break a live listing.
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _cached_inventory() -> list[dict]:
+    """Read-only hints for 'rc agents' when sockets are denied. Never used to target a pane."""
+    try:
+        rows = json.loads(_inventory_path().read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("pid"), int) or row["pid"] <= 0:
+            continue
+        if not all(isinstance(row.get(k), str) for k in ("id", "cli", "owner", "cwd", "start")):
+            continue
+        if row["start"] and row["start"] == _foreground_start(row["pid"]):
+            agent = {k: row[k] for k in _INVENTORY_FIELDS}
+            agent.update(where="herdr", name="", status="unknown", discovery="cache")
+            out.append(agent)
     return out
 
 
@@ -260,10 +380,11 @@ def tab_state(agent: dict) -> tuple[str, int]:
     return _status_from(activity, target), activity
 
 
-def tab_agents(socket: str = TMUX_SOCKET) -> list[dict]:
+def tab_agents(socket: str = TMUX_SOCKET, *, denied: list[str] | None = None) -> list[dict]:
     """Agents in plain Remote Control tabs (herdr's own views are skipped)."""
     out = []
-    raw = _tmux("list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{window_activity}", socket=socket)
+    raw = _tmux("list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{window_activity}",
+                socket=socket, denied=denied)
     for line in raw.splitlines():
         parts = line.split("\t")
         if len(parts) != 4 or parts[0].startswith("hv-") or not parts[1].isdigit():
@@ -290,9 +411,12 @@ def tab_agents(socket: str = TMUX_SOCKET) -> list[dict]:
     return out
 
 
-def list_agents(me: dict | None = None) -> list[dict]:
+def list_agents(me: dict | None = None, *, denied: list[str] | None = None, allow_cache: bool = False) -> list[dict]:
     me = me or {"profile": "", "pane": ""}
-    agents = herdr_agents() + tab_agents()
+    agents = herdr_agents(denied)
+    if allow_cache and denied and "herdr" in denied:
+        agents = _cached_inventory()
+    agents += tab_agents(denied=denied)
     for a in agents:
         a["owner_label"] = label_of(a["owner"])
         a["root"] = git_root(a["cwd"]) if a["cwd"] else ""
@@ -342,13 +466,10 @@ def recent_notes(now: float | None = None) -> list[dict]:
 # --- talking to an agent ----------------------------------------------------
 
 
-def _find(agent_id: str, me: dict) -> dict | None:
-    return next((a for a in list_agents(me) if a["id"] == agent_id), None)
-
-
 def read_screen(agent: dict, lines: int) -> str:
     if agent["where"] == "herdr":
-        out = _run(["herdr", "agent", "read", agent["id"], "--source", "recent-unwrapped", "--lines", str(lines)])
+        target = "pane" if agent.get("discovery") == "process" else "agent"
+        out = _run(["herdr", target, "read", agent["id"], "--source", "recent-unwrapped", "--lines", str(lines)])
         raw = out.stdout if out and out.returncode == 0 else ""
     else:
         raw = _tmux("capture-pane", "-p", "-J", "-S", f"-{lines}", "-t", f"={agent['id'][3:]}:")
@@ -991,19 +1112,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "whoami":
         print(json.dumps({**me, "label": label_of(me["profile"]), "home": str(profiles.home_of(me["profile"]) or primary_home())}))
         return 0
+    denied: list[str] = []
+    agents = list_agents(me, denied=denied, allow_cache=args.cmd == "agents")
     if args.cmd == "agents":
-        agents = list_agents(me)
         if args.here is not None:
             agents = same_project(agents, args.here)
+        if denied:
+            note = " Showing previously listed processes still in the foreground." if any(
+                a.get("discovery") == "cache" for a in agents
+            ) else ""
+            print(f"rc: sandbox or permissions blocked {', '.join(denied)}. Agent list incomplete.{note} "
+                  "Retry with permission to access local sockets for a live list.", file=sys.stderr)
         if args.json:
             print(json.dumps(agents, ensure_ascii=False, indent=1))
-        else:
+        elif agents or not denied:
             print(_table(agents))
-            if args.here is not None:
+            if args.here is not None and not denied:
                 print(f"\n{len(agents)} other agent(s) in {git_root(args.here)}")
-        return 0
-    agent = _find(args.id, me)
+        return 1 if denied and not agents else 0
+    agent = next((a for a in agents if a["id"] == args.id), None)
     if not agent:
+        service = "tmux" if args.id.startswith("rc:") else "herdr"
+        if service in denied:
+            print(f"rc: access to {service} denied. Retry with permission to access local sockets.", file=sys.stderr)
+            return 1
         print(f"rc: no agent {args.id} (see `rc agents`)", file=sys.stderr)
         return 1
     if args.cmd == "read":
@@ -1019,6 +1151,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if agent["you"]:
         print("rc: that is you", file=sys.stderr)
+        return 1
+    if agent.get("discovery") == "process":
+        print(f"rc: herdr has no agent integration for {args.id}. Only `rc read` is available.", file=sys.stderr)
         return 1
     lines = max(1, min(args.lines, 2000))
     if args.cmd == "wait":

@@ -1,8 +1,10 @@
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -60,6 +62,126 @@ class AgentsTests(unittest.TestCase):
     def test_here_shows_the_others_in_the_same_repo(self) -> None:
         others = agents.same_project(self.listed({"profile": "", "pane": "w1:p1"}), str(self.repo / "web"))
         self.assertEqual([a["id"] for a in others], ["w1:p2"])
+
+    def test_herdr_panes_include_unregistered_agents_but_not_shells(self) -> None:
+        panes = [
+            {"pane_id": "w1:p1", "agent": "codex", "agent_status": "idle", "cwd": str(self.repo)},
+            {"pane_id": "w1:p2", "terminal_title_stripped": "chat", "foreground_cwd": str(self.repo / "web")},
+            {"pane_id": "w1:p3", "terminal_title_stripped": "grok"},
+            {"pane_id": "w1:p4"},
+            {"pane_id": "w1:p5"},
+        ]
+        argv = [["codex"], ["agent"], ["zsh"], ["less", "claude"], ["node", "/bin/custom-ai.js"]]
+
+        def run(cmd, timeout=5):
+            if cmd[1:3] == ["pane", "list"]:
+                return done(json.dumps({"result": {"panes": panes}}))
+            self.assertEqual(cmd[1:3], ["pane", "process-info"])
+            n = int(cmd[-1][-1])
+            info = {"shell_pid": n, "foreground_processes": [{"pid": 100 + n, "argv": argv[n - 1]}]}
+            return done(json.dumps({"result": {"process_info": info}}))
+
+        with (
+            mock.patch.object(agents, "_run", run),
+            mock.patch.object(agents, "owner_of", lambda pid: "rosa" if pid == 102 else ""),
+            mock.patch.object(agents, "_is_grok", lambda pid: pid == 102),
+            mock.patch.object(agents.adapters, "known", return_value={"custom-ai"}),
+            mock.patch.object(agents, "find_cli", side_effect=AssertionError("must ignore background jobs")),
+            mock.patch.object(agents, "foreground_argv", lambda pid: argv[pid - 1]),
+            mock.patch.object(agents, "_foreground_start", return_value="200"),
+        ):
+            names = set()
+            found = agents.herdr_agents(candidates=names)
+        self.assertEqual([a["cli"] for a in found], ["codex", "grok", "custom-ai"])
+        self.assertEqual(found[0]["status"], "idle")
+        self.assertEqual(found[1]["owner"], "rosa")
+        self.assertEqual(found[1]["discovery"], "process")
+        self.assertEqual(found[1]["cwd"], str(self.repo / "web"))
+        self.assertEqual(found[1]["status"], "unknown")
+        self.assertIn("custom-ai", names)
+        self.assertIn("less", names)
+
+    def test_grok_alias_survives_a_binary_update_without_capturing_cursor(self) -> None:
+        with mock.patch.object(agents.os.path, "realpath", return_value="/home/u/.grok/downloads/agent-host-2.0.9-linux-x86_64"):
+            self.assertTrue(agents._is_grok(101))
+        with mock.patch.dict(os.environ, {"PATH": str(self.home)}):
+            self.assertFalse(agents._is_grok(99999999))
+
+    def test_herdr_host_is_not_a_second_agent_in_tmux(self) -> None:
+        with mock.patch.object(agents, "_cmdline", lambda pid: ["herdr"] if pid == 1 else ["codex"]), \
+             mock.patch.object(agents, "_children", return_value=[2]):
+            self.assertEqual(agents.find_cli(1), ("", 0))
+
+    def test_proxy_finds_herdr_without_an_interactive_shell(self) -> None:
+        binary = self.home / ".local/bin/herdr"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\necho '{\"result\":{\"panes\":[]}}'\n")
+        binary.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(agents._herdr("pane", "list"), {"panes": []})
+
+    def test_read_process_only_agent_uses_the_pane(self) -> None:
+        target = {"id": "w1:p2", "where": "herdr", "discovery": "process"}
+        with mock.patch.object(agents, "_run", return_value=done("answer\n")) as run:
+            self.assertEqual(agents.read_screen(target, 20).strip(), "answer")
+        run.assert_called_once_with(["herdr", "pane", "read", "w1:p2", "--source", "recent-unwrapped", "--lines", "20"])
+
+    def blocked_command(self, argv):
+        def blocked(cmd, timeout=5):
+            error = "kind: PermissionDenied" if cmd[0] == "herdr" else "Operation not permitted"
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=error)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(agents, "_run", blocked),
+            mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}),
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = agents.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_restricted_listing_is_read_only_and_distinguishes_reused_pids(self) -> None:
+        rows = [
+            {"id": f"w1:p{n}", "pid": n, "cli": "grok", "cwd": str(self.repo), "owner": "", "name": "private title"}
+            for n in (1, 2, 3, 4)
+        ]
+        with mock.patch.object(agents, "_foreground_start", return_value="100"):
+            agents._save_inventory(rows)
+        path = agents._inventory_path()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("private title", path.read_text())
+        with mock.patch.object(agents, "_foreground_start", lambda pid: {1: "100", 2: "100", 3: "200", 4: ""}[pid]):
+            code, out, err = self.blocked_command(["agents", "--here", str(self.repo), "--json"])
+            self.assertEqual(code, 0)
+            self.assertIn("herdr, tmux", err)
+            self.assertIn("incomplete", err)
+            result = json.loads(out)
+            self.assertEqual([a["id"] for a in result], ["w1:p2"])
+            self.assertEqual(result[0]["discovery"], "cache")
+            self.assertEqual(result[0]["status"], "unknown")
+            with mock.patch.object(agents, "_send") as send:
+                code, _, err = self.blocked_command(["prompt", "w1:p2", "task"])
+                self.assertEqual(code, 1)
+                self.assertIn("access to herdr denied", err)
+                send.assert_not_called()
+
+    def test_access_denied_does_not_report_zero_agents(self) -> None:
+        code, out, err = self.blocked_command(["agents", "--here"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("permission", err)
+        agents._inventory_path().parent.mkdir(parents=True)
+        agents._inventory_path().write_text("{broken")
+        code, out, err = self.blocked_command(["agents", "--json"])
+        self.assertEqual((code, json.loads(out)), (1, []))
+        self.assertIn("incomplete", err)
+
+    def test_genuinely_empty_listing_is_successful(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(agents, "_run", return_value=done("")), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(agents.main(["agents"]), 0)
+        self.assertIn("(no agents)", out.getvalue())
+        self.assertEqual(err.getvalue(), "")
 
     def test_caller_from_a_profile_home(self) -> None:
         env = {"HOME": str(self.home / ".local/share/remote-control/profiles/rosa"), "HERDR_PANE_ID": "w1:p2"}
