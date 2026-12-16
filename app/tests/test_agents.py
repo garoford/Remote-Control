@@ -260,6 +260,18 @@ class AgentsTests(unittest.TestCase):
         self.assertFalse(result["sent"])
         self.assertEqual(agents.recent_notes(), [])
 
+    def test_herdr_rejection_does_not_replace_last_prompt_or_claim_delivery(self) -> None:
+        target = {"id": "w1:p2", "where": "herdr", "cli": "grok", "owner": ""}
+        agents.remember_sent(target["id"], "previous", 123)
+        for code in ("agent_not_ready", "agent_not_found", "agent_blocked"):
+            response = done(json.dumps({"error": {"code": code}}), code=1)
+            with mock.patch.object(agents, "_run", return_value=response) as run:
+                result = agents.prompt(target, "next", {"profile": "", "pane": "w1:p1"}, wait=5)
+                self.assertFalse(result["sent"])
+                self.assertEqual(result["status"], "error:" + code)
+                self.assertEqual(agents.last_sent(target["id"])["text"], "previous")
+                run.assert_called_once()
+
     def test_tab_status_from_last_output(self) -> None:
         with mock.patch.object(agents, "_tmux", lambda *a, **k: "Edit file?\n Do you want to make this edit to x.py?\n > 1. Yes\n\n"):
             self.assertEqual(agents._status_from(100, "=rcabc:", now=101), "working")

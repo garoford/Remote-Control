@@ -54,13 +54,13 @@ def notes_file() -> Path:
     return primary_home() / ".local" / "share" / "remote-control" / "agent-messages.jsonl"
 
 
-def _run(cmd: list[str], timeout: float = 5) -> subprocess.CompletedProcess | None:
+def _run(cmd: list[str], timeout: float | None = 5, *, stdin: str | None = None) -> subprocess.CompletedProcess | None:
     env = {**os.environ, "HOME": str(primary_home()), "HERDR_SOCKET_PATH": herdr_socket()}
     # The proxy's non-interactive PATH often omits herdr's install directory.
     if cmd[0] == "herdr":
         env["PATH"] = env.get("PATH", os.defpath) + os.pathsep + str(primary_home() / ".local" / "bin")
     try:
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, env=env, input=stdin, capture_output=True, text=True, timeout=timeout)
     except PermissionError as exc:
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=str(exc))
     except (OSError, subprocess.TimeoutExpired):
@@ -702,9 +702,127 @@ def _wait_tab(agent: dict, timeout: int, sent_at: int | None = None) -> str:
         time.sleep(0.5)
 
 
+def _same_pane_cli(agent: dict) -> bool:
+    """A pane can outlive its agent. Never submit to the shell left behind."""
+    pid = agent.get("pid")
+    if agent.get("discovery") != "process" or not pid:
+        return False
+    info = (_herdr("pane", "process-info", "--pane", agent["id"]) or {}).get("process_info") or {}
+    return bool(
+        info.get("foreground_processes")
+        and _pane_cli(info, False) == (agent["cli"], pid)
+        and owner_of(pid) == agent["owner"]
+        and _foreground_start(pid)
+    )
+
+
+def _pane_state(agent: dict) -> tuple[str, str]:
+    """Apply herdr's screen rules even when it missed the CLI's executable name."""
+    if not _same_pane_cli(agent):
+        return "error:agent_changed", ""
+    read = _run(["herdr", "pane", "read", agent["id"], "--source", "detection", "--lines", "80"])
+    if not read or read.returncode or not read.stdout.strip():
+        return "error:screen_unavailable", ""
+    screen = read.stdout
+    kind = "cursor" if agent["cli"] in GROK_ALIASES else agent["cli"]
+    result = _run(["herdr", "agent", "explain", "--file", "/dev/stdin", "--agent", kind, "--json"], stdin=screen)
+    try:
+        state = json.loads(result.stdout) if result and not result.returncode else {}
+    except ValueError:
+        state = {}
+    # The detector can default to idle even for a blank screen. Require
+    # visible evidence before treating this pane as ready for a prompt.
+    if not isinstance(state, dict):
+        return "unknown", screen
+    if state.get("visible_blocker") or state.get("state") == "blocked":
+        return "blocked", screen
+    if state.get("visible_working") or state.get("state") == "working":
+        return "working", screen
+    if not state.get("visible_idle"):
+        return "unknown", screen
+    if kind == "grok" and not re.search(r"(?m)^[ \t]*│[ \t]*❯[ \t]*│[ \t]*\n[ \t]*╰[^\n]*Grok", screen):
+        return "draft", screen
+    return "idle", screen
+
+
+def _submit_pane(agent: dict, text: str, profile: str) -> tuple[str, str]:
+    """Keep concurrent prompts from being pasted into the same input box."""
+    if not text.strip() or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text):
+        return "error:invalid_prompt", ""
+    if not PANE_ID_RE.fullmatch(agent["id"]):
+        return "error:agent_changed", ""
+    lock = _inventory_path().parent / (agent["id"] + ".lock")
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock.open("a")
+    except OSError:
+        return "error:input_lock_unavailable", ""
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "error:agent_working", ""
+        return _paste_prompt(agent, text, profile)
+
+
+def _paste_prompt(agent: dict, text: str, profile: str) -> tuple[str, str]:
+    """Paste into a verified CLI and recheck the recipient before pressing Enter."""
+    from .herdr import lock_owner
+
+    state, before = _pane_state(agent)
+    if state != "idle":
+        if state in ("blocked", "working", "draft"):
+            return "error:agent_" + state, ""
+        return state if state.startswith("error:") else "error:agent_not_ready", ""
+    pane = agent["id"]
+    if lock_owner(pane) not in (None, profile) or not _same_pane_cli(agent):
+        return "error:agent_changed", ""
+    # send-text is literal. Bracketed paste keeps line breaks in the editor,
+    # while sending Enter separately lets us stop if the CLI exited.
+    pasted = _run(["herdr", "pane", "send-text", pane, "\x1b[200~" + text + "\x1b[201~"])
+    if not pasted or pasted.returncode:
+        return "error:paste_failed", ""
+    time.sleep(0.3)
+    state, after = _pane_state(agent)
+    if state not in ("draft", "idle") or (agent["cli"] == "grok" and after == before):
+        return "error:paste_interrupted", ""
+    if lock_owner(pane) not in (None, profile) or not _same_pane_cli(agent):
+        return "error:paste_interrupted", ""
+    submitted = _run(["herdr", "pane", "send-keys", pane, "enter"])
+    if not submitted or submitted.returncode:
+        return "error:submit_uncertain", ""
+    return "", before
+
+
+def _wait_pane(agent: dict, timeout: int, before: str | None = None) -> str:
+    """Wait for a fresh turn, including a quick reply between two polls."""
+    start = time.monotonic()
+    working = False
+    previous = before
+    changed_at = start
+    while True:
+        state, screen = _pane_state(agent)
+        now = time.monotonic()
+        if state.startswith("error:") or state == "blocked":
+            return state
+        if screen != previous:
+            previous, changed_at = screen, now
+        if state == "working":
+            working = True
+        if state == "idle" and (before is None or working or (screen != before and now - changed_at >= QUICK_S)):
+            return "idle"
+        if timeout and now - start >= timeout:
+            return "error:timeout"
+        if not working and now - start >= START_S:
+            return "error:agent_prompt_stalled" if before is not None else "error:agent_not_ready"
+        time.sleep(0.4)
+
+
 def wait_for(agent: dict, timeout: int = WAIT_DEFAULT) -> str:
     """Block until the agent finishes its turn: idle, done, blocked or error:*."""
     if agent["where"] == "herdr":
+        if agent.get("discovery") == "process":
+            return _wait_pane(agent, timeout)
         out = _run(["herdr", "agent", "wait", agent["id"], *_until(timeout)], timeout=timeout + 15 if timeout else None)
         return _herdr_status(out)
     return _wait_tab(agent, timeout)
@@ -726,8 +844,15 @@ def prompt(agent: dict, text: str, me: dict, wait: int | None = None) -> dict:
     if foreign:
         text = f"[Mensaje del agente de {label_of(me['profile'])}] {text}"
     status = ""
-    remember_sent(agent["id"], text, time.time())
-    if agent["where"] == "herdr":
+    started = time.time()
+    before = None
+    if agent.get("discovery") == "cache":
+        return {"sent": False, "foreign": foreign, "status": "error:live_access_required"}
+    if agent.get("discovery") == "process":
+        status, before = _submit_pane(agent, text, me["profile"])
+        if status:
+            return {"sent": False, "foreign": foreign, "status": status}
+    elif agent["where"] == "herdr":
         cmd = ["herdr", "agent", "prompt", agent["id"], text]
         limit: float | None = 15
         if wait is not None:
@@ -735,19 +860,25 @@ def prompt(agent: dict, text: str, me: dict, wait: int | None = None) -> dict:
             cmd += ["--wait", *_until(wait)]
             limit = wait + 15 if wait else None
         out = _run(cmd, timeout=limit)
-        if wait is not None:
+        if out is None:
+            return {"sent": False, "foreign": foreign, "status": "error:submit_uncertain"}
+        if wait is not None or out.returncode:
             status = _herdr_status(out)
             # Rejected before anything was typed.
-            if status in ("error:agent_blocked", "error:agent_not_found"):
+            if status in ("error:agent_blocked", "error:agent_not_found", "error:agent_not_ready"):
                 return {"sent": False, "foreign": foreign, "status": status}
-        elif not out or out.returncode != 0:
-            return {"sent": False, "foreign": foreign, "status": "error:send"}
+            if out.returncode and (wait is None or status not in ("error:timeout", "error:agent_prompt_stalled")):
+                return {"sent": False, "foreign": foreign, "status": "error:submit_uncertain"}
     else:
         target = f"={agent['id'][3:]}:"
         sent_at = int(time.time())
         _tmux("send-keys", "-t", target, "-l", text)
         time.sleep(0.3)
         _tmux("send-keys", "-t", target, "Enter")
+    try:
+        remember_sent(agent["id"], text, started)
+    except OSError:
+        print("rc: submitted, but could not save the prompt for `rc reply`.", file=sys.stderr)
     if foreign:
         add_note(
             {
@@ -769,7 +900,9 @@ def prompt(agent: dict, text: str, me: dict, wait: int | None = None) -> dict:
                     "--body", f"Le escribió a {agent['cli']} en {agent['id']}", "--sound", "request",
                 ]
             )
-    if wait is not None and agent["where"] != "herdr":
+    if wait is not None and before is not None:
+        status = _wait_pane(agent, wait, before)
+    elif wait is not None and agent["where"] != "herdr":
         status = _wait_tab(agent, wait, sent_at)
     return {"sent": True, "foreign": foreign, "status": status}
 
@@ -912,7 +1045,7 @@ def biggest_pane(layout: dict) -> tuple[str, str]:
     return best[0], "right" if best[1] >= best[2] * 2.2 else "down"
 
 
-def _herdr_ready(pane: str, cli: str, limit: float = READY_S) -> str:
+def _herdr_ready(pane: str, agent: dict, limit: float = READY_S) -> str:
     """Until the CLI in a new pane is up and quiet (as _wait_ready)."""
     start = time.monotonic()
     while time.monotonic() - start < limit:
@@ -924,11 +1057,18 @@ def _herdr_ready(pane: str, cli: str, limit: float = READY_S) -> str:
         if row.get("agent") and status in FINISHED:
             return status
         if not row.get("agent"):
-            # A CLI herdr does not detect (a learned one): up once it runs.
+            # Keep the same verified process identity as an existing pane so
+            # rc spawn --prompt can use the same guarded submission.
             info = (_herdr("pane", "process-info", "--pane", pane) or {}).get("process_info") or {}
-            shell = info.get("shell_pid")
-            if isinstance(shell, int) and find_cli(shell)[0] and time.monotonic() - start > 4:
-                return "idle"
+            cli, pid = _pane_cli(info, False)
+            if cli and time.monotonic() - start > 4:
+                if cli != agent["cli"] and not (cli == "grok" and agent["cli"] in GROK_ALIASES):
+                    return "error:agent_changed"
+                target = dict(agent, discovery="process", pid=pid, cli=cli)
+                state, _ = _pane_state(target)
+                if state != "working":
+                    agent.update(target)
+                    return state
     return "error:timeout"
 
 
@@ -967,7 +1107,7 @@ def spawn_herdr(cli: str, cli_args: list[str], me: dict, cwd: str) -> tuple[dict
         "id": pane, "where": "herdr", "cli": cli, "name": "", "owner": me["profile"],
         "owner_label": label_of(me["profile"]), "cwd": cwd, "status": "", "you": False, "pid": 0,
     }
-    return agent, _herdr_ready(pane, cli)
+    return agent, _herdr_ready(pane, agent)
 
 
 def close_spawned(agent_id: str, me: dict) -> str:
@@ -1152,9 +1292,6 @@ def main(argv: list[str] | None = None) -> int:
     if agent["you"]:
         print("rc: that is you", file=sys.stderr)
         return 1
-    if agent.get("discovery") == "process":
-        print(f"rc: herdr has no agent integration for {args.id}. Only `rc read` is available.", file=sys.stderr)
-        return 1
     lines = max(1, min(args.lines, 2000))
     if args.cmd == "wait":
         timeout = max(0, args.timeout)
@@ -1170,6 +1307,18 @@ def _send(agent: dict, text: str, me: dict, wait: int | None, lines: int) -> int
             return report(agent, result["status"], lines, 0)
         if result["status"] == "error:locked":
             print(f"rc: {result['holder']} locked {agent['id']}: only their own agents can write there; nothing was sent.", file=sys.stderr)
+            return 1
+        if result["status"] in ("error:paste_failed", "error:paste_interrupted", "error:submit_uncertain"):
+            print(f"rc: delivery to {agent['id']} is uncertain. Check `rc read {agent['id']}` before retrying.", file=sys.stderr)
+            return 1
+        reasons = {
+            "error:agent_working": "is busy",
+            "error:agent_draft": "has an unfinished draft",
+            "error:agent_changed": "no longer has the same foreground agent",
+            "error:agent_not_ready": "has no verified input prompt",
+        }
+        if result["status"] in reasons:
+            print(f"rc: {agent['id']} {reasons[result['status']]}. Nothing sent. Check `rc read {agent['id']}`.", file=sys.stderr)
             return 1
         print(f"rc: could not send to {agent['id']} ({result['status']})", file=sys.stderr)
         return 1
